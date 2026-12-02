@@ -123,7 +123,7 @@ export function speedBandGroups(types: number[]): SpeedBandGroup[] {
  * on how many groups there are; bounds and type lists are bound parameters.
  */
 function bandFilter(groups: SpeedBandGroup[]): {
-  sql: string;
+  predicate: string;
   params: Record<string, unknown>;
 } {
   const params: Record<string, unknown> = {};
@@ -135,7 +135,7 @@ function bandFilter(groups: SpeedBandGroup[]): {
         AND vessel_id IN (SELECT vessel_id FROM reg WHERE type_id IN {band${i}Types:Array(Int32)}))`;
   });
   return {
-    sql: `AND speed IS NOT NULL AND (${terms.join("\n        OR ")})`,
+    predicate: `speed IS NOT NULL AND (${terms.join("\n        OR ")})`,
     params,
   };
 }
@@ -164,11 +164,36 @@ function runFilter(source: string, partitionBy: string): string {
 }
 
 function lagGapSeconds(partitionBy: string): string {
-  return `dateDiff('second',
-        lagInFrame(event_time, 1, event_time) OVER (
-          PARTITION BY ${partitionBy} ORDER BY event_time
-          ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
-        event_time)`;
+  const frame = `PARTITION BY ${partitionBy} ORDER BY event_time
+          ROWS BETWEEN 1 PRECEDING AND CURRENT ROW`;
+  return `dateDiff('second', lagInFrame(event_time, 1, event_time) OVER (
+          ${frame}), event_time)`;
+}
+
+/** Keep the 30-minute default's credit rule. A raised minimum requires
+ * consecutive fishing fixes, so a measured break in fishing splits the run.
+ */
+function runTrack(
+  minRunSeconds: number,
+  predicate: string,
+  partitionBy: string,
+) {
+  if (minRunSeconds <= ACTIVITY_MIN_RUN_SECONDS) {
+    return {
+      points: "any((latitude, longitude))",
+      filter: `AND ${predicate}`,
+      gap: lagGapSeconds(partitionBy),
+    };
+  }
+  const inBand = "tupleElement(p, 3)";
+  const previousInBand = `lagInFrame(${inBand}, 1, toUInt8(0)) OVER (
+        PARTITION BY ${partitionBy} ORDER BY event_time
+        ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)`;
+  return {
+    points: `argMax((latitude, longitude, toUInt8(ifNull(${predicate}, 0))), (ingest_time, source_id))`,
+    filter: "AND vessel_id IN (SELECT vessel_id FROM reg)",
+    gap: `if(${inBand} AND ${previousInBand}, ${lagGapSeconds(partitionBy)}, 0)`,
+  };
 }
 
 /**
@@ -189,6 +214,8 @@ function lagGapSeconds(partitionBy: string): string {
  */
 export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
   const band = bandFilter(speedBandGroups(req.types));
+  const minRunSeconds = req.minRunSeconds ?? ACTIVITY_MIN_RUN_SECONDS;
+  const track = runTrack(minRunSeconds, band.predicate, "vessel_id");
   const window =
     "event_time >= {from:DateTime64(3)} AND event_time < {to:DateTime64(3)}";
   // The returned cells: every cell a point inside the bbox can fall in,
@@ -207,7 +234,7 @@ export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
             "toInt32(floor(longitude / {gridLon:Float64}))",
             "toInt32(floor(latitude / {gridLat:Float64}))",
           )}
-          ${band.sql})`,
+          AND ${band.predicate})`,
         cells: `AND ${inReturnedCells("ix", "iy")}`,
       }
     : { candidates: "", cells: "" };
@@ -215,16 +242,16 @@ export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
   WITH
   ${REGISTRY_CTE},
   fx AS (
-    SELECT vessel_id, event_time, any((latitude, longitude)) AS p
+    SELECT vessel_id, event_time, ${track.points} AS p
     FROM ais_position_fixes
     WHERE ${window}
       ${regional.candidates}
-      ${band.sql}
+      ${track.filter}
     GROUP BY vessel_id, event_time
   ),
   credited AS (
     SELECT vessel_id, event_time, tupleElement(p, 1) AS la,
-      tupleElement(p, 2) AS lo, ${lagGapSeconds("vessel_id")} AS gap_s
+      tupleElement(p, 2) AS lo, ${track.gap} AS gap_s
     FROM fx
   ),
   ${runFilter("credited", "vessel_id")},
@@ -250,7 +277,7 @@ export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
       types: req.types,
       ...band.params,
       maxGap: ACTIVITY_MAX_GAP_SECONDS,
-      minRun: req.minRunSeconds ?? ACTIVITY_MIN_RUN_SECONDS,
+      minRun: minRunSeconds,
       gridLon: ACTIVITY_GRID.lonDeg,
       gridLat: ACTIVITY_GRID.latDeg,
       ...(req.bbox
@@ -347,6 +374,8 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
     return `(longitude >= {lon${i}Min:Float64} AND longitude <= {lon${i}Max:Float64})`;
   });
   const band = bandFilter(speedBandGroups(req.types));
+  const minRunSeconds = req.minRunSeconds ?? ACTIVITY_MIN_RUN_SECONDS;
+  const track = runTrack(minRunSeconds, band.predicate, "vessel_id, w");
   const query = `
   WITH
   ${REGISTRY_CTE},
@@ -356,20 +385,20 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
     WHERE ${anyWindow}
       AND latitude >= {minLat:Float64} AND latitude <= {maxLat:Float64}
       AND (${lonTerms.join(" OR ")})
-      ${band.sql}
+      AND ${band.predicate}
   ),
   fx AS (
     SELECT vessel_id, multiIf(${windowIndex.join(", ")}, -1) AS w, event_time,
-      any((latitude, longitude)) AS p
+      ${track.points} AS p
     FROM ais_position_fixes
     WHERE ${anyWindow}
       AND vessel_id IN (SELECT vessel_id FROM cand)
-      ${band.sql}
+      ${track.filter}
     GROUP BY vessel_id, w, event_time
   ),
   credited AS (
     SELECT vessel_id, w, event_time, tupleElement(p, 1) AS la,
-      tupleElement(p, 2) AS lo, ${lagGapSeconds("vessel_id, w")} AS gap_s
+      tupleElement(p, 2) AS lo, ${track.gap} AS gap_s
     FROM fx
   ),
   ${runFilter("credited", "vessel_id, w")},
@@ -402,7 +431,7 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
       types: req.types,
       ...band.params,
       maxGap: ACTIVITY_MAX_GAP_SECONDS,
-      minRun: req.minRunSeconds ?? ACTIVITY_MIN_RUN_SECONDS,
+      minRun: minRunSeconds,
       gridLon: ACTIVITY_GRID.lonDeg,
       gridLat: ACTIVITY_GRID.latDeg,
       ...areaParams,
