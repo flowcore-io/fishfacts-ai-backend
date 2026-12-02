@@ -361,6 +361,8 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
       username: CH_USER,
       password: CH_PASSWORD,
       database: DATABASE,
+      // Use fresh connections to avoid socket reuse across the integration queries.
+      keep_alive: { enabled: false },
     });
     source = new ClickhouseActivitySource(client);
     await client.insert({
