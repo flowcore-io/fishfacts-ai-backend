@@ -347,6 +347,14 @@ const dayWindow = (d: string) => ({
   to: day(String(Number(d) + 1).padStart(2, "0"), "00:00"),
 });
 
+// A test can issue several HTTP queries to the CI service; Bun's five-second
+// default can expire even though its individual ClickHouse queries succeed.
+const CLICKHOUSE_TEST_TIMEOUT_MS = 45_000;
+
+function testClickHouse(name: string, run: () => Promise<void>) {
+  test(name, run, CLICKHOUSE_TEST_TIMEOUT_MS);
+}
+
 describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
   beforeAll(async () => {
     // No try/catch: a configured ClickHouse that fails setup fails the suite.
@@ -361,8 +369,6 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
       username: CH_USER,
       password: CH_PASSWORD,
       database: DATABASE,
-      // Use fresh connections to avoid socket reuse across the integration queries.
-      keep_alive: { enabled: false },
     });
     source = new ClickhouseActivitySource(client);
     await client.insert({
@@ -385,138 +391,173 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
     }
   });
 
-  test("minutes are the time between in-band fixes, the 30-min cap included, the 31st minute not", async () => {
-    const map = await cells("01", null);
-    expect(map.get(cellKey(62.01, -6.75))).toBeCloseTo(55, 9);
-    expect(map.size).toBe(1); // the non-fishing type adds no cell and no minute
-    const rows = await hover([dayWindow("01")], 62.025, -6.75, 1);
-    expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([[V.gapRule, 55]]);
-  });
+  testClickHouse(
+    "minutes are the time between in-band fixes, the 30-min cap included, the 31st minute not",
+    async () => {
+      const map = await cells("01", null);
+      expect(map.get(cellKey(62.01, -6.75))).toBeCloseTo(55, 9);
+      expect(map.size).toBe(1); // the non-fishing type adds no cell and no minute
+      const rows = await hover([dayWindow("01")], 62.025, -6.75, 1);
+      expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
+        [V.gapRule, 55],
+      ]);
+    },
+  );
 
-  test("leave the bbox and re-enter: the regional cell keeps the global minutes (A3)", async () => {
-    const inside = cellKey(55.01, 0.05);
-    const outside = cellKey(54.97, 0.05);
-    const global = await cells("02", null);
-    const regional = await cells("02", NA);
-    expect(global.get(inside)).toBeCloseTo(10, 9);
-    expect(global.get(outside)).toBeCloseTo(10, 9);
-    expect(regional.get(inside)).toBeCloseTo(10, 9);
-    expect(regional.has(outside)).toBe(false); // outside the bbox: not returned
-    const rows = await hover([dayWindow("02")], 55.005, 0.05, 1);
-    expect(rows.map((r) => r.minutes)).toEqual([10]);
-  });
+  testClickHouse(
+    "leave the bbox and re-enter: the regional cell keeps the global minutes (A3)",
+    async () => {
+      const inside = cellKey(55.01, 0.05);
+      const outside = cellKey(54.97, 0.05);
+      const global = await cells("02", null);
+      const regional = await cells("02", NA);
+      expect(global.get(inside)).toBeCloseTo(10, 9);
+      expect(global.get(outside)).toBeCloseTo(10, 9);
+      expect(regional.get(inside)).toBeCloseTo(10, 9);
+      expect(regional.has(outside)).toBe(false); // outside the bbox: not returned
+      const rows = await hover([dayWindow("02")], 55.005, 0.05, 1);
+      expect(rows.map((r) => r.minutes)).toEqual([10]);
+    },
+  );
 
-  test("the first fix inside the bbox is credited the gap from the fix outside it", async () => {
-    const inside = cellKey(55.01, 0.05);
-    const global = await cells("03", null);
-    const regional = await cells("03", NA);
-    expect(global.get(inside)).toBeCloseTo(20, 9);
-    expect(regional.get(inside)).toBeCloseTo(20, 9);
-    const rows = await hover([dayWindow("03")], 55.005, 0.05, 1);
-    expect(rows.map((r) => r.minutes)).toEqual([20]);
-  });
+  testClickHouse(
+    "the first fix inside the bbox is credited the gap from the fix outside it",
+    async () => {
+      const inside = cellKey(55.01, 0.05);
+      const global = await cells("03", null);
+      const regional = await cells("03", NA);
+      expect(global.get(inside)).toBeCloseTo(20, 9);
+      expect(regional.get(inside)).toBeCloseTo(20, 9);
+      const rows = await hover([dayWindow("03")], 55.005, 0.05, 1);
+      expect(rows.map((r) => r.minutes)).toEqual([20]);
+    },
+  );
 
-  test("a cell straddling the bbox edge is returned whole", async () => {
-    const edge = cellKey(55.01, 0.05);
-    expect(cellKey(54.995, 0.05)).toBe(edge);
-    const global = await cells("04", null);
-    const regional = await cells("04", NA);
-    expect(global.get(edge)).toBeCloseTo(45, 9);
-    expect(regional.get(edge)).toBeCloseTo(45, 9);
-  });
+  testClickHouse(
+    "a cell straddling the bbox edge is returned whole",
+    async () => {
+      const edge = cellKey(55.01, 0.05);
+      expect(cellKey(54.995, 0.05)).toBe(edge);
+      const global = await cells("04", null);
+      const regional = await cells("04", NA);
+      expect(global.get(edge)).toBeCloseTo(45, 9);
+      expect(regional.get(edge)).toBeCloseTo(45, 9);
+    },
+  );
 
-  test("a vessel only in the outside part of a returned edge cell still counts there", async () => {
-    const edge = cellKey(55.01, 0.05);
-    expect(cellKey(54.995, 0.05)).toBe(edge);
-    const global = await cells("08", null);
-    const regional = await cells("08", NA);
-    expect(global.get(edge)).toBeCloseTo(20, 9);
-    expect(regional.get(edge)).toBeCloseTo(20, 9);
-    const rows = await hover([dayWindow("08")], 55.005, 0.05, 1);
-    expect(
-      rows
-        .map((r) => [r.vesselId, r.minutes])
-        .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0)),
-    ).toEqual([
-      [V.outsidePartOnly, 10],
-      [V.insidePartPartner, 10],
-    ]);
-  });
+  testClickHouse(
+    "a vessel only in the outside part of a returned edge cell still counts there",
+    async () => {
+      const edge = cellKey(55.01, 0.05);
+      expect(cellKey(54.995, 0.05)).toBe(edge);
+      const global = await cells("08", null);
+      const regional = await cells("08", NA);
+      expect(global.get(edge)).toBeCloseTo(20, 9);
+      expect(regional.get(edge)).toBeCloseTo(20, 9);
+      const rows = await hover([dayWindow("08")], 55.005, 0.05, 1);
+      expect(
+        rows
+          .map((r) => [r.vesselId, r.minutes])
+          .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0)),
+      ).toEqual([
+        [V.outsidePartOnly, 10],
+        [V.insidePartPartner, 10],
+      ]);
+    },
+  );
 
-  test("regional = global = hover, cell by cell, for every scenario day", async () => {
-    for (const d of ["01", "02", "03", "04", "07", "08"]) {
-      const global = await cells(d, null);
-      const regional = await cells(d, NA);
-      for (const [key, minutes] of regional) {
-        expect(global.get(key)).toBeCloseTo(minutes, 9);
+  testClickHouse(
+    "regional = global = hover, cell by cell, for every scenario day",
+    async () => {
+      for (const d of ["01", "02", "03", "04", "07", "08"]) {
+        const global = await cells(d, null);
+        const regional = await cells(d, NA);
+        for (const [key, minutes] of regional) {
+          expect(global.get(key)).toBeCloseTo(minutes, 9);
+        }
+        for (const [key, minutes] of global) {
+          const [ix = 0, iy = 0] = key.split(",").map(Number);
+          const [lon, lat] = [(ix + 0.5) * 0.1, (iy + 0.5) * 0.03];
+          const rows = await hover([dayWindow(d)], lat, lon, 1);
+          expect(rows.reduce((s, r) => s + r.minutes, 0)).toBeCloseTo(
+            minutes,
+            9,
+          );
+        }
       }
-      for (const [key, minutes] of global) {
-        const [ix = 0, iy = 0] = key.split(",").map(Number);
-        const [lon, lat] = [(ix + 0.5) * 0.1, (iy + 0.5) * 0.03];
-        const rows = await hover([dayWindow(d)], lat, lon, 1);
-        expect(rows.reduce((s, r) => s + r.minutes, 0)).toBeCloseTo(minutes, 9);
-      }
-    }
-  });
+    },
+  );
 
-  test("antimeridian: a hover east of ±180 finds the vessel just west of it", async () => {
-    const global = await cells("05", null);
-    expect(global.get(cellKey(-40, -179.95))).toBeCloseTo(10, 9);
-    const rows = await hover([dayWindow("05")], -40.005, 179.95, 25);
-    expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
-      [V.antimeridianWest, 10],
-    ]);
-  });
+  testClickHouse(
+    "antimeridian: a hover east of ±180 finds the vessel just west of it",
+    async () => {
+      const global = await cells("05", null);
+      expect(global.get(cellKey(-40, -179.95))).toBeCloseTo(10, 9);
+      const rows = await hover([dayWindow("05")], -40.005, 179.95, 25);
+      expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
+        [V.antimeridianWest, 10],
+      ]);
+    },
+  );
 
-  test("antimeridian: a hover west of ±180 finds the vessel just east of it", async () => {
-    const global = await cells("06", null);
-    expect(global.get(cellKey(-40, 179.95))).toBeCloseTo(10, 9);
-    const rows = await hover([dayWindow("06")], -40.005, -179.95, 25);
-    expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
-      [V.antimeridianEast, 10],
-    ]);
-  });
+  testClickHouse(
+    "antimeridian: a hover west of ±180 finds the vessel just east of it",
+    async () => {
+      const global = await cells("06", null);
+      expect(global.get(cellKey(-40, 179.95))).toBeCloseTo(10, 9);
+      const rows = await hover([dayWindow("06")], -40.005, -179.95, 25);
+      expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
+        [V.antimeridianEast, 10],
+      ]);
+    },
+  );
 
-  test("hover windows: each is its own track, as its own heatmap is, and the minutes add", async () => {
-    const w0 = { from: day("07", "00:00"), to: day("07", "01:00") };
-    const w1 = { from: day("07", "01:00"), to: day("07", "02:00") };
-    const rows = await hover([w0, w1], 62.025, -6.75, 1);
-    // w0: 00:50 is credited 20; w1: 01:05 starts a new track, 01:15 gets 10
-    expect(
-      rows
-        .map((r) => [r.window, r.minutes])
-        .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0)),
-    ).toEqual([
-      [0, 20],
-      [1, 10],
-    ]);
-    const merged = mergeHoverRows(rows);
-    expect(merged.vessels).toHaveLength(1);
-    expect(merged.vessels[0]?.minutes).toBeCloseTo(30, 9);
-  });
+  testClickHouse(
+    "hover windows: each is its own track, as its own heatmap is, and the minutes add",
+    async () => {
+      const w0 = { from: day("07", "00:00"), to: day("07", "01:00") };
+      const w1 = { from: day("07", "01:00"), to: day("07", "02:00") };
+      const rows = await hover([w0, w1], 62.025, -6.75, 1);
+      // w0: 00:50 is credited 20; w1: 01:05 starts a new track, 01:15 gets 10
+      expect(
+        rows
+          .map((r) => [r.window, r.minutes])
+          .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0)),
+      ).toEqual([
+        [0, 20],
+        [1, 10],
+      ]);
+      const merged = mergeHoverRows(rows);
+      expect(merged.vessels).toHaveLength(1);
+      expect(merged.vessels[0]?.minutes).toBeCloseTo(30, 9);
+    },
+  );
 
-  test("a run credited less than the minimum credits nothing; a longer one all of it", async () => {
-    expect(ACTIVITY_MIN_RUN_SECONDS).toBe(30 * 60);
-    const key = cellKey(62.01, -6.75);
-    // Off: 20 + 40 min. On: the 20-min run goes, the 40-min run stays whole.
-    expect((await cells("09", null)).get(key)).toBeCloseTo(60, 9);
-    expect(
-      (await cells("09", null, ACTIVITY_MIN_RUN_SECONDS)).get(key),
-    ).toBeCloseTo(40, 9);
-    expect(
-      (await cells("09", NA, ACTIVITY_MIN_RUN_SECONDS)).get(key),
-    ).toBeCloseTo(40, 9);
-    const rows = await hover(
-      [dayWindow("09")],
-      62.025,
-      -6.75,
-      1,
-      ACTIVITY_MIN_RUN_SECONDS,
-    );
-    expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
-      [V.shortAndLongRun, 40],
-    ]);
-  });
+  testClickHouse(
+    "a run credited less than the minimum credits nothing; a longer one all of it",
+    async () => {
+      expect(ACTIVITY_MIN_RUN_SECONDS).toBe(30 * 60);
+      const key = cellKey(62.01, -6.75);
+      // Off: 20 + 40 min. On: the 20-min run goes, the 40-min run stays whole.
+      expect((await cells("09", null)).get(key)).toBeCloseTo(60, 9);
+      expect(
+        (await cells("09", null, ACTIVITY_MIN_RUN_SECONDS)).get(key),
+      ).toBeCloseTo(40, 9);
+      expect(
+        (await cells("09", NA, ACTIVITY_MIN_RUN_SECONDS)).get(key),
+      ).toBeCloseTo(40, 9);
+      const rows = await hover(
+        [dayWindow("09")],
+        62.025,
+        -6.75,
+        1,
+        ACTIVITY_MIN_RUN_SECONDS,
+      );
+      expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
+        [V.shortAndLongRun, 40],
+      ]);
+    },
+  );
 
   test.each([
     ["11", V.twoRuns, 120],
@@ -550,36 +591,45 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
         vessels: [{ vesselId, minutes: 300 }],
       });
     },
+    CLICKHOUSE_TEST_TIMEOUT_MS,
   );
 
-  test("a short observed transit splits fishing runs when a higher minimum is selected", async () => {
-    const longCell = cellKey(62.01, -6.75);
-    const shortCell = cellKey(62.01, -7.75);
-    const off = await cells("13", null, ACTIVITY_MIN_RUN_SECONDS);
-    expect(off.get(shortCell)).toBe(120);
-    expect(off.get(longCell)).toBe(320);
+  testClickHouse(
+    "a short observed transit splits fishing runs when a higher minimum is selected",
+    async () => {
+      const longCell = cellKey(62.01, -6.75);
+      const shortCell = cellKey(62.01, -7.75);
+      const off = await cells("13", null, ACTIVITY_MIN_RUN_SECONDS);
+      expect(off.get(shortCell)).toBe(120);
+      expect(off.get(longCell)).toBe(320);
 
-    const minimum = 3 * 60 * 60;
-    expect(await cells("13", null, minimum)).toEqual(
-      new Map([[longCell, 300]]),
-    );
-    expect(await cells("13", NA, minimum)).toEqual(new Map([[longCell, 300]]));
-    expect(await hover([dayWindow("13")], 62.025, -7.75, 1, minimum)).toEqual(
-      [],
-    );
-    expect(
-      await hover([dayWindow("13")], 62.025, -6.75, 1, minimum),
-    ).toMatchObject([{ minutes: 300, vesselId: V.shortTransit }]);
-  });
+      const minimum = 3 * 60 * 60;
+      expect(await cells("13", null, minimum)).toEqual(
+        new Map([[longCell, 300]]),
+      );
+      expect(await cells("13", NA, minimum)).toEqual(
+        new Map([[longCell, 300]]),
+      );
+      expect(await hover([dayWindow("13")], 62.025, -7.75, 1, minimum)).toEqual(
+        [],
+      );
+      expect(
+        await hover([dayWindow("13")], 62.025, -6.75, 1, minimum),
+      ).toMatchObject([{ minutes: 300, vesselId: V.shortTransit }]);
+    },
+  );
 
-  test("a run exactly at the minimum still counts", async () => {
+  testClickHouse("a run exactly at the minimum still counts", async () => {
     expect(
       (await cells("11", null, 2 * 60 * 60)).get(cellKey(62.01, -7.75)),
     ).toBe(120);
   });
 
-  test("a pelagic vessel at 5.5 kn is steaming: no cell, no hover row", async () => {
-    expect((await cells("10", null)).size).toBe(0);
-    expect(await hover([dayWindow("10")], 62.025, -6.75, 1)).toEqual([]);
-  });
+  testClickHouse(
+    "a pelagic vessel at 5.5 kn is steaming: no cell, no hover row",
+    async () => {
+      expect((await cells("10", null)).size).toBe(0);
+      expect(await hover([dayWindow("10")], 62.025, -6.75, 1)).toEqual([]);
+    },
+  );
 });
