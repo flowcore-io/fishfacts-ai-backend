@@ -20,6 +20,7 @@ import { type ClickHouseClient, createClient } from "@clickhouse/client";
 import {
   ACTIVITY_DEFAULT_FLAGS,
   ACTIVITY_DEFAULT_TYPES,
+  ACTIVITY_MIN_RUN_SECONDS,
   type ActivityBbox,
   type ActivityCellRow,
   activityCellIndex,
@@ -62,6 +63,12 @@ const V = {
   nonFishingType: 8,
   outsidePartOnly: 9,
   insidePartPartner: 10,
+  shortAndLongRun: 11,
+  steaming: 12,
+  twoRuns: 13,
+  fourRuns: 14,
+  allShort: 15,
+  shortTransit: 16,
 } as const;
 
 type Fix = {
@@ -89,6 +96,23 @@ function row(f: Fix) {
 }
 
 const day = (d: string, hhmm: string) => `2025-10-${d}T${hhmm}:00Z`;
+
+function fishingRun(
+  vessel: number,
+  date: string,
+  startHour: number,
+  hours: number,
+  lon: number,
+): Fix[] {
+  return Array.from({ length: hours * 6 + 1 }, (_, index) => ({
+    vessel,
+    at: new Date(
+      Date.parse(day(date, "00:00")) + (startHour * 60 + index * 10) * 60_000,
+    ).toISOString(),
+    lat: 62.01,
+    lon,
+  }));
+}
 
 const FIXES: Fix[] = [
   // Gap rule, one cell: 10 + 10 + (dup) + 30 (exactly the cap) + 0 (31 > cap)
@@ -188,6 +212,54 @@ const FIXES: Fix[] = [
     lon: -6.75,
   })),
 
+  // The minimum run: a 20-min run (00:00–00:20), a 40-min hole that ends it,
+  // then a 40-min run (01:00–01:40). Only the second is credited.
+  ...[
+    "00:00",
+    "00:10",
+    "00:20",
+    "01:00",
+    "01:10",
+    "01:20",
+    "01:30",
+    "01:40",
+  ].map((t) => ({
+    vessel: V.shortAndLongRun,
+    at: day("09", t),
+    lat: 62.01,
+    lon: -6.75,
+  })),
+
+  // 5 kn is the ceiling for every type; 5.5 kn is steaming, even if pelagic.
+  ...["00:00", "00:10", "00:20", "00:30", "00:40"].map((t) => ({
+    vessel: V.steaming,
+    at: day("10", t),
+    lat: 62.01,
+    lon: -6.75,
+    speed: 5.5,
+  })),
+
+  ...fishingRun(V.twoRuns, "11", 0, 5, -6.75),
+  ...fishingRun(V.twoRuns, "11", 6, 2, -7.75),
+  ...fishingRun(V.fourRuns, "12", 0, 1, -7.75),
+  ...fishingRun(V.fourRuns, "12", 2, 2, -7.75),
+  ...fishingRun(V.fourRuns, "12", 5, 1, -7.75),
+  ...fishingRun(V.fourRuns, "12", 7, 5, -6.75),
+  ...fishingRun(V.allShort, "12", 7, 2, -6.75),
+
+  ...fishingRun(V.shortTransit, "13", 0, 2, -7.75),
+  {
+    vessel: V.shortTransit,
+    at: day("13", "02:10"),
+    lat: 62.01,
+    lon: -7.25,
+    speed: 8,
+  },
+  ...fishingRun(V.shortTransit, "13", 0, 5, -6.75).map((fix) => ({
+    ...fix,
+    at: new Date(Date.parse(fix.at) + 140 * 60_000).toISOString(),
+  })),
+
   // A registered non-fishing type at fishing speed, right on scenario 1's cell.
   { vessel: V.nonFishingType, at: day("01", "00:00"), lat: 62.01, lon: -6.75 },
   { vessel: V.nonFishingType, at: day("01", "00:10"), lat: 62.01, lon: -6.75 },
@@ -204,6 +276,9 @@ const REGISTRY = [
     })),
   { vessel_id: V.nonFishingType, type_id: 1, flag: "NZ", name: "Cargo" },
 ];
+// The steaming scenario's vessel is pelagic, whose band used to reach 7.5 kn.
+const steamer = REGISTRY.find((r) => r.vessel_id === V.steaming);
+if (steamer) steamer.type_id = 2;
 
 let admin: ClickHouseClient | null = null;
 let client: ClickHouseClient | null = null;
@@ -220,17 +295,23 @@ function chEnv(): Env {
 }
 
 /** Heatmap minutes per cell key `"ix,iy"`, summed over flags/types. */
+/**
+ * The scenarios below test the gap rule, the bbox and the windows on runs of
+ * a few fixes, so they turn the minimum run off (0); the minimum run has its
+ * own scenarios, which pass `ACTIVITY_MIN_RUN_SECONDS`.
+ */
 async function cells(
   d: string,
   bbox: ActivityBbox | null,
-  nextDay = String(Number(d) + 1).padStart(2, "0"),
+  minRunSeconds = 0,
 ): Promise<Map<string, number>> {
   const rows: ActivityCellRow[] = await source.getActivityCells({
     from: day(d, "00:00"),
-    to: day(nextDay, "00:00"),
+    to: day(String(Number(d) + 1).padStart(2, "0"), "00:00"),
     bbox,
     flags: FLAGS,
     types: TYPES,
+    minRunSeconds,
   });
   return new Map(
     rows.map(([ix, iy, , w]) => [
@@ -248,6 +329,7 @@ async function hover(
   lat: number,
   lon: number,
   radiusKm: number,
+  minRunSeconds = 0,
 ) {
   return source.getHoverRows({
     windows,
@@ -256,6 +338,7 @@ async function hover(
     radiusKm,
     flags: FLAGS,
     types: TYPES,
+    minRunSeconds,
   });
 }
 
@@ -408,5 +491,93 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
     const merged = mergeHoverRows(rows);
     expect(merged.vessels).toHaveLength(1);
     expect(merged.vessels[0]?.minutes).toBeCloseTo(30, 9);
+  });
+
+  test("a run credited less than the minimum credits nothing; a longer one all of it", async () => {
+    expect(ACTIVITY_MIN_RUN_SECONDS).toBe(30 * 60);
+    const key = cellKey(62.01, -6.75);
+    // Off: 20 + 40 min. On: the 20-min run goes, the 40-min run stays whole.
+    expect((await cells("09", null)).get(key)).toBeCloseTo(60, 9);
+    expect(
+      (await cells("09", null, ACTIVITY_MIN_RUN_SECONDS)).get(key),
+    ).toBeCloseTo(40, 9);
+    expect(
+      (await cells("09", NA, ACTIVITY_MIN_RUN_SECONDS)).get(key),
+    ).toBeCloseTo(40, 9);
+    const rows = await hover(
+      [dayWindow("09")],
+      62.025,
+      -6.75,
+      1,
+      ACTIVITY_MIN_RUN_SECONDS,
+    );
+    expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
+      [V.shortAndLongRun, 40],
+    ]);
+  });
+
+  test.each([
+    ["11", V.twoRuns, 120],
+    ["12", V.fourRuns, 240],
+  ])(
+    "a 3 h minimum leaves only the 5 h run on day %s",
+    async (date, vesselId, shortMinutes) => {
+      const longCell = cellKey(62.01, -6.75);
+      const shortCell = cellKey(62.01, -7.75);
+      const off = await cells(date, null, ACTIVITY_MIN_RUN_SECONDS);
+      expect(off.get(shortCell)).toBe(shortMinutes);
+      expect(off.get(longCell)).toBe(date === "12" ? 420 : 300);
+
+      const selectedMinimum = 3 * 60 * 60;
+      expect(await cells(date, null, selectedMinimum)).toEqual(
+        new Map([[longCell, 300]]),
+      );
+      expect(
+        await hover([dayWindow(date)], 62.025, -7.75, 1, selectedMinimum),
+      ).toEqual([]);
+      const rows = await hover(
+        [dayWindow(date)],
+        62.025,
+        -6.75,
+        1,
+        selectedMinimum,
+      );
+      expect(mergeHoverRows(rows)).toMatchObject({
+        vesselCount: 1,
+        totalMinutes: 300,
+        vessels: [{ vesselId, minutes: 300 }],
+      });
+    },
+  );
+
+  test("a short observed transit splits fishing runs when a higher minimum is selected", async () => {
+    const longCell = cellKey(62.01, -6.75);
+    const shortCell = cellKey(62.01, -7.75);
+    const off = await cells("13", null, ACTIVITY_MIN_RUN_SECONDS);
+    expect(off.get(shortCell)).toBe(120);
+    expect(off.get(longCell)).toBe(320);
+
+    const minimum = 3 * 60 * 60;
+    expect(await cells("13", null, minimum)).toEqual(
+      new Map([[longCell, 300]]),
+    );
+    expect(await cells("13", NA, minimum)).toEqual(new Map([[longCell, 300]]));
+    expect(await hover([dayWindow("13")], 62.025, -7.75, 1, minimum)).toEqual(
+      [],
+    );
+    expect(
+      await hover([dayWindow("13")], 62.025, -6.75, 1, minimum),
+    ).toMatchObject([{ minutes: 300, vesselId: V.shortTransit }]);
+  });
+
+  test("a run exactly at the minimum still counts", async () => {
+    expect(
+      (await cells("11", null, 2 * 60 * 60)).get(cellKey(62.01, -7.75)),
+    ).toBe(120);
+  });
+
+  test("a pelagic vessel at 5.5 kn is steaming: no cell, no hover row", async () => {
+    expect((await cells("10", null)).size).toBe(0);
+    expect(await hover([dayWindow("10")], 62.025, -6.75, 1)).toEqual([]);
   });
 });
