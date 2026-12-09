@@ -239,6 +239,7 @@ async function buildHeatmap(
     bbox: q.bbox,
     flags: q.flags,
     types: q.types,
+    minRunSeconds: q.minRunMinutes * 60,
   });
   const fresh = JSON.stringify(
     buildActivityFeatureCollection(rows, {
@@ -246,6 +247,7 @@ async function buildHeatmap(
       to: q.to,
       bbox: q.bbox,
       generatedAt: new Date(now()).toISOString(),
+      minRunMinutes: q.minRunMinutes,
       cached: false,
     }),
   );
@@ -273,6 +275,7 @@ async function buildHover(
     radiusKm: q.radiusKm,
     flags: q.flags,
     types: q.types,
+    minRunSeconds: q.minRunMinutes * 60,
   });
   const gz = await gzipAsync(JSON.stringify(mergeHoverRows(rows)));
   return { fresh: gz, stored: gz };

@@ -18,6 +18,8 @@ import type {
 const NOW = Date.parse("2026-11-09T12:00:00Z");
 const SEASON =
   "/?from=2025-09-10T00:00:00Z&to=2025-10-29T00:00:00Z&bbox=-30,55,35,80";
+const HOVER =
+  "/vessels?windows=2025-09-10T00:00:00Z/2025-10-29T00:00:00Z,2024-09-10T00:00:00Z/2024-10-29T00:00:00Z&lat=62.2351&lon=-4.25&radiusKm=15";
 
 type Calls = {
   cells: ActivityCellsRequest[];
@@ -118,6 +120,7 @@ describe("GET /api/ais/activity", () => {
       to: "2025-10-29T00:00:00.000Z",
       bbox: [-30, 55, 35, 80],
       grid: [0.1, 0.03],
+      minRunMinutes: 0,
       cached: false,
     });
     // the source gets the normalised query
@@ -127,8 +130,48 @@ describe("GET /api/ais/activity", () => {
       bbox: [-30, 55, 35, 80],
       flags: ["CA", "DK", "FO", "GB", "GL", "IE", "IS", "NO", "NZ", "RU", "SE"],
       types: [2, 3, 4, 5, 6, 8, 10, 28, 29],
+      minRunSeconds: 0,
     });
   });
+
+  test("no minimum is off; a requested one gets its own cache entry", async () => {
+    const { source, calls } = fakeSource();
+    const app = makeApp(source);
+
+    for (const [query, minutes] of [
+      ["", 0],
+      ["&minRunMinutes=0", 0],
+      ["&minRunMinutes=10", 10],
+      ["&minRunMinutes=180", 180],
+    ] as const) {
+      const heatmap = await app.request(SEASON + query);
+      expect(heatmap.status).toBe(200);
+      expect((await heatmap.json()).meta.minRunMinutes).toBe(minutes);
+      expect((await app.request(HOVER + query)).status).toBe(200);
+    }
+
+    // "" and "0" are the same request, so the second is a cache hit.
+    expect(calls.cells.map((req) => req.minRunSeconds)).toEqual([
+      0, 600, 10800,
+    ]);
+    expect(calls.hover.map((req) => req.minRunSeconds)).toEqual([
+      0, 600, 10800,
+    ]);
+  });
+
+  test.each(["", "-1", "2.5", "Infinity", "120min", "132481"])(
+    "both routes reject invalid minRunMinutes %j",
+    async (minutes) => {
+      const { source } = fakeSource();
+      const app = makeApp(source);
+      expect(
+        (await app.request(`${SEASON}&minRunMinutes=${minutes}`)).status,
+      ).toBe(400);
+      expect(
+        (await app.request(`${HOVER}&minRunMinutes=${minutes}`)).status,
+      ).toBe(400);
+    },
+  );
 
   test("plain JSON when the client does not accept gzip", async () => {
     const { source } = fakeSource();
@@ -282,9 +325,6 @@ describe("GET /api/ais/activity", () => {
 });
 
 describe("GET /api/ais/activity/vessels", () => {
-  const HOVER =
-    "/vessels?windows=2025-09-10T00:00:00Z/2025-10-29T00:00:00Z,2024-09-10T00:00:00Z/2024-10-29T00:00:00Z&lat=62.2351&lon=-4.25&radiusKm=15";
-
   test("200 with the contract shape; the source gets rounded, sorted inputs", async () => {
     const { source, calls } = fakeSource({
       hover: [

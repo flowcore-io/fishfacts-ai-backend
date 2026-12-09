@@ -122,6 +122,58 @@ describe("buildActivityCellsQuery, regional", () => {
   });
 });
 
+describe("the minimum run is opt-in", () => {
+  const cellsReq = {
+    from: "2025-09-10T00:00:00.000Z",
+    to: "2025-10-29T00:00:00.000Z",
+    bbox: [-30, 55, 35, 80] as [number, number, number, number],
+    flags: FLAGS,
+    types: TYPES,
+  };
+  const hoverReq = {
+    windows: [
+      { from: "2025-10-01T00:00:00.000Z", to: "2025-10-02T00:00:00.000Z" },
+    ],
+    lat: 62,
+    lon: -6.7,
+    radiusKm: 5,
+    flags: FLAGS,
+    types: TYPES,
+  };
+
+  // Without one, deploying the parameter must not change any answer: the
+  // query is the one from before the minimum existed, with no run stage.
+  test.each([
+    ["heatmap", () => buildActivityCellsQuery(cellsReq)],
+    ["hover", () => buildActivityHoverQuery(hoverReq)],
+    [
+      "heatmap at 0",
+      () => buildActivityCellsQuery({ ...cellsReq, minRunSeconds: 0 }),
+    ],
+  ])("%s without a minimum has no run stage", (_, build) => {
+    const built = build();
+    expect(built.query).not.toContain("run_s");
+    expect(built.query).not.toContain("kept AS");
+    expect(built.query).toContain("any((latitude, longitude)) AS p");
+    expect(built.query_params.minRun).toBeUndefined();
+  });
+
+  test.each([
+    [
+      "heatmap",
+      () => buildActivityCellsQuery({ ...cellsReq, minRunSeconds: 7200 }),
+    ],
+    [
+      "hover",
+      () => buildActivityHoverQuery({ ...hoverReq, minRunSeconds: 7200 }),
+    ],
+  ])("%s with a minimum keeps only runs at least that long", (_, build) => {
+    const built = build();
+    expect(built.query).toContain("run_s >= {minRun:UInt32}");
+    expect(built.query_params.minRun).toBe(7200);
+  });
+});
+
 describe("speedBandGroups", () => {
   test("the FE's 9 types fall into three bands", () => {
     expect(speedBandGroups(TYPES)).toEqual([

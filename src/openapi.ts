@@ -713,11 +713,23 @@ export const openApiDocument = {
             description:
               "CSV of FishFacts vessel-type ids; default the FE 9: 2,28,4,3,5,10,29,8,6",
           },
+          {
+            name: "minRunMinutes",
+            in: "query",
+            schema: {
+              type: "integer",
+              minimum: 0,
+              maximum: 132480,
+              default: 0,
+            },
+            description:
+              "Minimum credited minutes per fishing run, inclusive. Omitted or 0 is off: the answer is the same as without the parameter. Above 0, a run is consecutive in-band fixes with no step over the gap rule, and an out-of-band or missing speed also ends it. Evaluated within each window before spatial aggregation.",
+          },
         ],
         responses: {
           "200": {
             description:
-              "GeoJSON FeatureCollection (application/geo+json) with `meta`",
+              "GeoJSON FeatureCollection (application/geo+json) with the applied minimum in `meta.minRunMinutes`",
           },
           "400": {
             description:
@@ -795,6 +807,18 @@ export const openApiDocument = {
             schema: { type: "string" },
             description: "As /api/ais/activity",
           },
+          {
+            name: "minRunMinutes",
+            in: "query",
+            schema: {
+              type: "integer",
+              minimum: 0,
+              maximum: 132480,
+              default: 0,
+            },
+            description:
+              "Minimum credited minutes per fishing run, inclusive. Omitted or 0 is off: the answer is the same as without the parameter. Above 0, a run is consecutive in-band fixes with no step over the gap rule, and an out-of-band or missing speed also ends it. Evaluated within each window before spatial aggregation.",
+          },
         ],
         responses: {
           "200": {
@@ -803,7 +827,7 @@ export const openApiDocument = {
           },
           "400": {
             description:
-              "`bad_request`: invalid or overlapping windows, lat/lon/radiusKm, flags or types",
+              "`bad_request`: invalid or overlapping windows, lat/lon/radiusKm, flags, types or minRunMinutes",
           },
           "401": {
             description:
