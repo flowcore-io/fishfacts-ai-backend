@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.18.0](https://github.com/flowcore-io/fishfacts-ai-backend/compare/v2.17.0...v2.18.0) (2026-12-09)
+
+
+### Features
+
+* **activity:** accept an optional minimum fishing run per request ([#216](https://github.com/flowcore-io/fishfacts-ai-backend/issues/216)) ([963e153](https://github.com/flowcore-io/fishfacts-ai-backend/commit/963e153a9749a44c551b64df1502e9465db347a3))
+
 ## [2.17.0](https://github.com/flowcore-io/fishfacts-ai-backend/compare/v2.16.2...v2.17.0) (2026-11-10)
 
 
