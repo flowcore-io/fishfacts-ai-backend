@@ -120,7 +120,7 @@ describe("GET /api/ais/activity", () => {
       to: "2025-10-29T00:00:00.000Z",
       bbox: [-30, 55, 35, 80],
       grid: [0.1, 0.03],
-      minRunMinutes: 30,
+      minRunMinutes: 0,
       cached: false,
     });
     // the source gets the normalised query
@@ -130,17 +130,18 @@ describe("GET /api/ais/activity", () => {
       bbox: [-30, 55, 35, 80],
       flags: ["CA", "DK", "FO", "GB", "GL", "IE", "IS", "NO", "NZ", "RU", "SE"],
       types: [2, 3, 4, 5, 6, 8, 10, 28, 29],
-      minRunSeconds: 1800,
+      minRunSeconds: 0,
     });
   });
 
-  test("heatmap and hover use the requested minimum and separate cache entries", async () => {
+  test("no minimum is off; a requested one gets its own cache entry", async () => {
     const { source, calls } = fakeSource();
     const app = makeApp(source);
 
     for (const [query, minutes] of [
-      ["", 30],
-      ["&minRunMinutes=10", 30],
+      ["", 0],
+      ["&minRunMinutes=0", 0],
+      ["&minRunMinutes=10", 10],
       ["&minRunMinutes=180", 180],
     ] as const) {
       const heatmap = await app.request(SEASON + query);
@@ -149,8 +150,13 @@ describe("GET /api/ais/activity", () => {
       expect((await app.request(HOVER + query)).status).toBe(200);
     }
 
-    expect(calls.cells.map((req) => req.minRunSeconds)).toEqual([1800, 10800]);
-    expect(calls.hover.map((req) => req.minRunSeconds)).toEqual([1800, 10800]);
+    // "" and "0" are the same request, so the second is a cache hit.
+    expect(calls.cells.map((req) => req.minRunSeconds)).toEqual([
+      0, 600, 10800,
+    ]);
+    expect(calls.hover.map((req) => req.minRunSeconds)).toEqual([
+      0, 600, 10800,
+    ]);
   });
 
   test.each(["", "-1", "2.5", "Infinity", "120min", "132481"])(

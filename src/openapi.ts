@@ -720,10 +720,10 @@ export const openApiDocument = {
               type: "integer",
               minimum: 0,
               maximum: 132480,
-              default: 30,
+              default: 0,
             },
             description:
-              "Minimum credited minutes per fishing run, inclusive. Values below 30 use the 30-minute floor. Above 30, an out-of-band or missing speed also ends a run. Evaluated within each window before spatial aggregation.",
+              "Minimum credited minutes per fishing run, inclusive. Omitted or 0 is off: the answer is the same as without the parameter. Above 0, a run is consecutive in-band fixes with no step over the gap rule, and an out-of-band or missing speed also ends it. Evaluated within each window before spatial aggregation.",
           },
         ],
         responses: {
@@ -814,10 +814,10 @@ export const openApiDocument = {
               type: "integer",
               minimum: 0,
               maximum: 132480,
-              default: 30,
+              default: 0,
             },
             description:
-              "Minimum credited minutes per fishing run, inclusive. Values below 30 use the 30-minute floor. Above 30, an out-of-band or missing speed also ends a run. Evaluated within each window before spatial aggregation.",
+              "Minimum credited minutes per fishing run, inclusive. Omitted or 0 is off: the answer is the same as without the parameter. Above 0, a run is consecutive in-band fixes with no step over the gap rule, and an out-of-band or missing speed also ends it. Evaluated within each window before spatial aggregation.",
           },
         ],
         responses: {

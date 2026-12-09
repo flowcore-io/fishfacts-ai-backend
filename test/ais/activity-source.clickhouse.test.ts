@@ -20,7 +20,6 @@ import { type ClickHouseClient, createClient } from "@clickhouse/client";
 import {
   ACTIVITY_DEFAULT_FLAGS,
   ACTIVITY_DEFAULT_TYPES,
-  ACTIVITY_MIN_RUN_SECONDS,
   type ActivityBbox,
   type ActivityCellRow,
   activityCellIndex,
@@ -230,13 +229,13 @@ const FIXES: Fix[] = [
     lon: -6.75,
   })),
 
-  // 5 kn is the ceiling for every type; 5.5 kn is steaming, even if pelagic.
+  // A pelagic vessel's band reaches 7.5 kn; 8 kn is steaming.
   ...["00:00", "00:10", "00:20", "00:30", "00:40"].map((t) => ({
     vessel: V.steaming,
     at: day("10", t),
     lat: 62.01,
     lon: -6.75,
-    speed: 5.5,
+    speed: 8,
   })),
 
   ...fishingRun(V.twoRuns, "11", 0, 5, -6.75),
@@ -276,7 +275,7 @@ const REGISTRY = [
     })),
   { vessel_id: V.nonFishingType, type_id: 1, flag: "NZ", name: "Cargo" },
 ];
-// The steaming scenario's vessel is pelagic, whose band used to reach 7.5 kn.
+// The steaming scenario's vessel is pelagic, whose band reaches 7.5 kn.
 const steamer = REGISTRY.find((r) => r.vessel_id === V.steaming);
 if (steamer) steamer.type_id = 2;
 
@@ -294,11 +293,12 @@ function chEnv(): Env {
   } as Env;
 }
 
-/** Heatmap minutes per cell key `"ix,iy"`, summed over flags/types. */
+const THIRTY_MINUTES = 30 * 60;
+
 /**
- * The scenarios below test the gap rule, the bbox and the windows on runs of
- * a few fixes, so they turn the minimum run off (0); the minimum run has its
- * own scenarios, which pass `ACTIVITY_MIN_RUN_SECONDS`.
+ * Heatmap minutes per cell key `"ix,iy"`, summed over flags/types. Without a
+ * minimum run, as the API answers when none is asked for; the minimum run has
+ * its own scenarios, which pass one.
  */
 async function cells(
   d: string,
@@ -494,22 +494,20 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
   });
 
   test("a run credited less than the minimum credits nothing; a longer one all of it", async () => {
-    expect(ACTIVITY_MIN_RUN_SECONDS).toBe(30 * 60);
     const key = cellKey(62.01, -6.75);
     // Off: 20 + 40 min. On: the 20-min run goes, the 40-min run stays whole.
     expect((await cells("09", null)).get(key)).toBeCloseTo(60, 9);
-    expect(
-      (await cells("09", null, ACTIVITY_MIN_RUN_SECONDS)).get(key),
-    ).toBeCloseTo(40, 9);
-    expect(
-      (await cells("09", NA, ACTIVITY_MIN_RUN_SECONDS)).get(key),
-    ).toBeCloseTo(40, 9);
+    expect((await cells("09", null, THIRTY_MINUTES)).get(key)).toBeCloseTo(
+      40,
+      9,
+    );
+    expect((await cells("09", NA, THIRTY_MINUTES)).get(key)).toBeCloseTo(40, 9);
     const rows = await hover(
       [dayWindow("09")],
       62.025,
       -6.75,
       1,
-      ACTIVITY_MIN_RUN_SECONDS,
+      THIRTY_MINUTES,
     );
     expect(rows.map((r) => [r.vesselId, r.minutes])).toEqual([
       [V.shortAndLongRun, 40],
@@ -524,7 +522,7 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
     async (date, vesselId, shortMinutes) => {
       const longCell = cellKey(62.01, -6.75);
       const shortCell = cellKey(62.01, -7.75);
-      const off = await cells(date, null, ACTIVITY_MIN_RUN_SECONDS);
+      const off = await cells(date, null);
       expect(off.get(shortCell)).toBe(shortMinutes);
       expect(off.get(longCell)).toBe(date === "12" ? 420 : 300);
 
@@ -553,7 +551,7 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
   test("a short observed transit splits fishing runs when a higher minimum is selected", async () => {
     const longCell = cellKey(62.01, -6.75);
     const shortCell = cellKey(62.01, -7.75);
-    const off = await cells("13", null, ACTIVITY_MIN_RUN_SECONDS);
+    const off = await cells("13", null);
     expect(off.get(shortCell)).toBe(120);
     expect(off.get(longCell)).toBe(320);
 
@@ -576,7 +574,7 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
     ).toBe(120);
   });
 
-  test("a pelagic vessel at 5.5 kn is steaming: no cell, no hover row", async () => {
+  test("a pelagic vessel at 8 kn is steaming: no cell, no hover row", async () => {
     expect((await cells("10", null)).size).toBe(0);
     expect(await hover([dayWindow("10")], 62.025, -6.75, 1)).toEqual([]);
   });

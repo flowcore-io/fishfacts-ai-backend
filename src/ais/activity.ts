@@ -47,12 +47,14 @@ export const ACTIVITY_DEFAULT_FLAGS = [
 export const ACTIVITY_DEFAULT_TYPES = [2, 28, 4, 3, 5, 10, 29, 8, 6] as const;
 
 /**
- * Speed band per vessel type, knots, inclusive at both ends.
+ * Speed band per vessel type, knots, inclusive at both ends. A mirror of
+ * fishfacts-fe `FISHING_SPEED_MAP`; 28 and 29 take its fallback
+ * `FISHING_ACTIVITY_RANGE` [0.3, 7.5].
  *
- * Every type tops out at 5 kn (Gilli N. Lorenzen and Jon Poulsen, 2026-11-16):
- * above that is steaming, and the 7.5 kn ceiling types 2, 28 and 29 had (the
- * fallback `FISHING_ACTIVITY_RANGE` of fishfacts-fe's old `FISHING_SPEED_MAP`)
- * drew transit lanes as fishing effort. The floors stay as they were.
+ * Unchanged on purpose: lowering 2, 28 and 29 to 5 kn (Gilli N. Lorenzen and
+ * Jon Poulsen, 2026-11-16) would change every answer on deploy, and Gilli's
+ * haul notes (2026-11-30) put towing up to 7.5 kn. That is decided together
+ * with the haul count, not here.
  *
  * This is the Activity layer's band and is deliberately NOT
  * `AIS_FISHING_*_KNOTS` from fishing-runs.ts: that one is the
@@ -61,15 +63,15 @@ export const ACTIVITY_DEFAULT_TYPES = [2, 28, 4, 3, 5, 10, 29, 8, 6] as const;
 export const ACTIVITY_SPEED_BANDS: Readonly<
   Record<number, readonly [number, number]>
 > = {
-  2: [0.3, 5],
+  2: [0.3, 7.5],
   3: [1, 5],
   4: [1, 5],
   5: [1, 5],
   6: [0.3, 5],
   8: [1, 5],
   10: [1, 5],
-  28: [0.3, 5],
-  29: [0.3, 5],
+  28: [0.3, 7.5],
+  29: [0.3, 7.5],
 };
 
 /**
@@ -80,17 +82,21 @@ export const ACTIVITY_SPEED_BANDS: Readonly<
 export const ACTIVITY_MAX_GAP_SECONDS = AIS_RUN_MAX_GAP_MINUTES * 60;
 
 /**
- * A run of in-band fixes (consecutive, no step over the gap rule) credited
- * less than this in total credits nothing: a short stretch at fishing speed,
- * e.g. slowing down for a turn, is not fishing (Gilli, 2026-11-16: drop the
- * "small outliers"). 30 min is the first guess; Jon Poulsen tunes it.
+ * The minimum fishing run when the caller asks for none: off. Without
+ * `minRunMinutes` both endpoints answer exactly as before the parameter
+ * existed, so deploying it changes nothing; only a caller that sends one sees
+ * a difference.
+ *
+ * With a minimum, a run of consecutive in-band fixes (no step over the gap
+ * rule, no measured out-of-band fix) credited less than it in total credits
+ * nothing: a short stretch at fishing speed, e.g. slowing down for a turn, is
+ * not fishing (Gilli, 2026-11-16: drop the "small outliers").
  *
  * A run is cut where the window cuts it, so a run straddling a window's edge
  * is judged by its part inside. That matters most for the FE's day-by-day
  * player, whose windows are one day long.
  */
-export const ACTIVITY_MIN_RUN_SECONDS = 30 * 60;
-const ACTIVITY_MIN_RUN_MINUTES = ACTIVITY_MIN_RUN_SECONDS / 60;
+export const ACTIVITY_DEFAULT_MIN_RUN_SECONDS = 0;
 
 /** Earliest instant either endpoint answers for (contract §1). */
 export const ACTIVITY_MIN_FROM_MS = Date.parse("2021-01-01T00:00:00Z");
@@ -115,7 +121,7 @@ export const ACTIVITY_HOVER_MAX_RADIUS_KM = 100;
  * (band, gap, minimum run, lattice, registry mapping). Cached past windows are otherwise
  * immutable, so this is the only thing that retires them.
  */
-export const ACTIVITY_RULES_VERSION = 2; // 2: 5 kn for every type, minimum run
+export const ACTIVITY_RULES_VERSION = 2; // 2: the minimum run joins the cache key
 
 export type ActivityErrorCode =
   | "bad_request"
@@ -326,14 +332,14 @@ function parseNumber(
 }
 
 function parseMinRunMinutes(raw: string | null): number | ActivityError {
-  if (raw === null) return ACTIVITY_MIN_RUN_MINUTES;
+  if (raw === null) return ACTIVITY_DEFAULT_MIN_RUN_SECONDS / 60;
   const text = raw.trim();
   const max = ACTIVITY_MAX_WINDOW_DAYS * 24 * 60;
   const minutes = /^\d+$/.test(text) ? Number(text) : Number.NaN;
   if (!Number.isInteger(minutes) || minutes > max) {
     return badRequest(`minRunMinutes must be a whole number from 0 to ${max}`);
   }
-  return Math.max(ACTIVITY_MIN_RUN_MINUTES, minutes);
+  return minutes;
 }
 
 const round = (value: number, dp: number) => {

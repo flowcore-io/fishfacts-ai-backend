@@ -20,16 +20,17 @@
  * event_time); each fix is credited the step since the previous one, unless
  * that step exceeds the 30-minute gap rule — then nothing, because time across
  * an AIS hole is not evidence of fishing. That is `/api/ais/effort`'s rule,
- * applied per lattice cell. A run of such fixes credited less than
- * `ACTIVITY_MIN_RUN_SECONDS` in all credits nothing (`runFilter`). It is
+ * applied per lattice cell. Only when the caller asks for a minimum run does
+ * a run of such fixes credited less than it in all credit nothing
+ * (`runStage`); without one the SQL is the pre-minimum query. It is
  * time, never a fix count: the Oct 2024 sampling change cut fixes ~3× while
  * the fleet held, and only a time weight is blind to that.
  */
 import type { ClickHouseClient } from "@clickhouse/client";
 import {
+  ACTIVITY_DEFAULT_MIN_RUN_SECONDS,
   ACTIVITY_GRID,
   ACTIVITY_MAX_GAP_SECONDS,
-  ACTIVITY_MIN_RUN_SECONDS,
   ACTIVITY_SPEED_BANDS,
   type ActivityBbox,
   type ActivityCellRow,
@@ -52,7 +53,7 @@ export type ActivityCellsRequest = {
   bbox: ActivityBbox | null;
   flags: string[];
   types: number[];
-  /** `ACTIVITY_MIN_RUN_SECONDS` unless given; tests pass 0 to isolate other rules. */
+  /** Off (`ACTIVITY_DEFAULT_MIN_RUN_SECONDS`) unless given. */
   minRunSeconds?: number;
 };
 
@@ -63,7 +64,7 @@ export type ActivityHoverRequest = {
   radiusKm: number;
   flags: string[];
   types: number[];
-  /** `ACTIVITY_MIN_RUN_SECONDS` unless given; tests pass 0 to isolate other rules. */
+  /** Off (`ACTIVITY_DEFAULT_MIN_RUN_SECONDS`) unless given. */
   minRunSeconds?: number;
 };
 
@@ -141,26 +142,41 @@ function bandFilter(groups: SpeedBandGroup[]): {
 }
 
 /**
- * Two CTEs, `runs` then `kept`, over `source` (which must carry `event_time`
- * and `gap_s`): each fix is numbered by its run, a run being consecutive fixes
- * with no step over the gap rule, and `run_s` is that run's credited seconds.
- * The caller keeps `run_s >= {minRun:UInt32}`. Computed over the whole
- * in-window track before any cell or circle is cut, so the bbox and the hover
- * see the same runs (contract A3).
+ * The minimum-run stage over `credited` (which must carry `event_time` and
+ * `gap_s`). Off, it adds nothing and the caller reads `credited` as before,
+ * so the query is the pre-minimum one, identical apart from whitespace.
+ * On, two CTEs, `runs` then `kept`: each fix is numbered by its run, a run
+ * being consecutive fixes with no step over the gap rule, `run_s` is that
+ * run's credited seconds, and `keep` holds only `run_s >= {minRun:UInt32}`.
+ * Computed over the whole in-window track before any cell or circle is cut,
+ * so the bbox and the hover see the same runs (contract A3).
  */
-function runFilter(source: string, partitionBy: string): string {
-  return `runs AS (
+function runStage(minRunSeconds: number, partitionBy: string) {
+  if (minRunSeconds <= 0) {
+    return { eventTime: "", ctes: "", from: "credited", keep: [] };
+  }
+  return {
+    eventTime: "event_time, ",
+    ctes: `runs AS (
     SELECT *,
       sum(if(gap_s > 0 AND gap_s <= {maxGap:UInt32}, 0, 1)) OVER (
         PARTITION BY ${partitionBy} ORDER BY event_time
         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
-    FROM ${source}
+    FROM credited
   ),
   kept AS (
     SELECT *,
       sum(${CREDIT_SECONDS}) OVER (PARTITION BY ${partitionBy}, run) AS run_s
     FROM runs
-  )`;
+  ),`,
+    from: "kept",
+    keep: ["run_s >= {minRun:UInt32}"],
+  };
+}
+
+/** `WHERE a AND b`, or nothing when there is no condition. */
+function where(conditions: string[]): string {
+  return conditions.length ? `WHERE ${conditions.join("\n      AND ")}` : "";
 }
 
 function lagGapSeconds(partitionBy: string): string {
@@ -170,15 +186,15 @@ function lagGapSeconds(partitionBy: string): string {
           ${frame}), event_time)`;
 }
 
-/** Keep the 30-minute default's credit rule. A raised minimum requires
- * consecutive fishing fixes, so a measured break in fishing splits the run.
+/** Off keeps the original credit rule. A minimum requires consecutive
+ * fishing fixes, so a measured break in fishing splits the run.
  */
 function runTrack(
   minRunSeconds: number,
   predicate: string,
   partitionBy: string,
 ) {
-  if (minRunSeconds <= ACTIVITY_MIN_RUN_SECONDS) {
+  if (minRunSeconds <= 0) {
     return {
       points: "any((latitude, longitude))",
       filter: `AND ${predicate}`,
@@ -214,8 +230,9 @@ function runTrack(
  */
 export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
   const band = bandFilter(speedBandGroups(req.types));
-  const minRunSeconds = req.minRunSeconds ?? ACTIVITY_MIN_RUN_SECONDS;
+  const minRunSeconds = req.minRunSeconds ?? ACTIVITY_DEFAULT_MIN_RUN_SECONDS;
   const track = runTrack(minRunSeconds, band.predicate, "vessel_id");
+  const run = runStage(minRunSeconds, "vessel_id");
   const window =
     "event_time >= {from:DateTime64(3)} AND event_time < {to:DateTime64(3)}";
   // The returned cells: every cell a point inside the bbox can fall in,
@@ -235,9 +252,9 @@ export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
             "toInt32(floor(latitude / {gridLat:Float64}))",
           )}
           AND ${band.predicate})`,
-        cells: `AND ${inReturnedCells("ix", "iy")}`,
+        cells: [inReturnedCells("ix", "iy")],
       }
-    : { candidates: "", cells: "" };
+    : { candidates: "", cells: [] };
   const query = `
   WITH
   ${REGISTRY_CTE},
@@ -250,17 +267,16 @@ export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
     GROUP BY vessel_id, event_time
   ),
   credited AS (
-    SELECT vessel_id, event_time, tupleElement(p, 1) AS la,
+    SELECT vessel_id, ${run.eventTime}tupleElement(p, 1) AS la,
       tupleElement(p, 2) AS lo, ${track.gap} AS gap_s
     FROM fx
   ),
-  ${runFilter("credited", "vessel_id")},
+  ${run.ctes}
   per_vessel AS (
     SELECT ${CELL_IX} AS ix, ${CELL_IY} AS iy, vessel_id,
       sum(${CREDIT_SECONDS}) / 60 AS minutes
-    FROM kept
-    WHERE run_s >= {minRun:UInt32}
-    ${regional.cells}
+    FROM ${run.from}
+    ${where([...run.keep, ...regional.cells])}
     GROUP BY ix, iy, vessel_id
     HAVING minutes > 0
   )
@@ -277,7 +293,7 @@ export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
       types: req.types,
       ...band.params,
       maxGap: ACTIVITY_MAX_GAP_SECONDS,
-      minRun: minRunSeconds,
+      ...(minRunSeconds > 0 ? { minRun: minRunSeconds } : {}),
       gridLon: ACTIVITY_GRID.lonDeg,
       gridLat: ACTIVITY_GRID.latDeg,
       ...(req.bbox
@@ -374,8 +390,9 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
     return `(longitude >= {lon${i}Min:Float64} AND longitude <= {lon${i}Max:Float64})`;
   });
   const band = bandFilter(speedBandGroups(req.types));
-  const minRunSeconds = req.minRunSeconds ?? ACTIVITY_MIN_RUN_SECONDS;
+  const minRunSeconds = req.minRunSeconds ?? ACTIVITY_DEFAULT_MIN_RUN_SECONDS;
   const track = runTrack(minRunSeconds, band.predicate, "vessel_id, w");
+  const run = runStage(minRunSeconds, "vessel_id, w");
   const query = `
   WITH
   ${REGISTRY_CTE},
@@ -397,17 +414,17 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
     GROUP BY vessel_id, w, event_time
   ),
   credited AS (
-    SELECT vessel_id, w, event_time, tupleElement(p, 1) AS la,
+    SELECT vessel_id, w, ${run.eventTime}tupleElement(p, 1) AS la,
       tupleElement(p, 2) AS lo, ${track.gap} AS gap_s
     FROM fx
   ),
-  ${runFilter("credited", "vessel_id, w")},
+  ${run.ctes}
   centred AS (
     SELECT vessel_id, w, gap_s,
       round((${CELL_IX} + 0.5) * {gridLon:Float64}, 3) AS clon,
       round((${CELL_IY} + 0.5) * {gridLat:Float64}, 3) AS clat
-    FROM kept
-    WHERE run_s >= {minRun:UInt32}
+    FROM ${run.from}
+    ${where(run.keep)}
   ),
   per_vessel AS (
     SELECT w, vessel_id, sum(${CREDIT_SECONDS}) / 60 AS minutes
@@ -431,7 +448,7 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
       types: req.types,
       ...band.params,
       maxGap: ACTIVITY_MAX_GAP_SECONDS,
-      minRun: minRunSeconds,
+      ...(minRunSeconds > 0 ? { minRun: minRunSeconds } : {}),
       gridLon: ACTIVITY_GRID.lonDeg,
       gridLat: ACTIVITY_GRID.latDeg,
       ...areaParams,
