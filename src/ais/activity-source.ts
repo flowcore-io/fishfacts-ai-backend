@@ -101,8 +101,8 @@ const CELL_IY = "toInt32(floor(la / {gridLat:Float64}))";
 export type SpeedBandGroup = { min: number; max: number; types: number[] };
 
 /**
- * The requested types grouped by identical speed band — at most two groups
- * today ([0.3, 5], [1, 5]). One group is one OR-term of the scan
+ * The requested types grouped by identical speed band — at most three groups
+ * today ([0.3, 7.5], [1, 5], [0.3, 5]). One group is one OR-term of the scan
  * predicate, so the band is tested on the raw fixes and the registry join can
  * wait until there is one row per (cell, vessel) instead of one per fix.
  */
