@@ -88,6 +88,7 @@ const V = {
   shortBySubSecond: 26,
   duplicate: 27,
   duplicateFirst: 28,
+  staleDuplicate: 29,
 } as const;
 
 type Fix = {
@@ -404,6 +405,21 @@ const FIXES: Fix[] = [
       { vessel, at: day(d, "00:20"), lat: 62, lon: -6.01 },
     ];
   }),
+
+  // The third cold review's duplicate: at 00:10 an older in-band fix at
+  // -6.01 and a later-ingested off-band one (9 kn) at -6. The later one wins,
+  // so without a minimum 00:10 is dropped, not drawn from the older fix.
+  { vessel: V.staleDuplicate, at: day("27", "00:00"), lat: 62, lon: -6 },
+  { vessel: V.staleDuplicate, at: day("27", "00:10"), lat: 62, lon: -6.01 },
+  {
+    vessel: V.staleDuplicate,
+    at: day("27", "00:10"),
+    lat: 62,
+    lon: -6,
+    speed: 9,
+    ingest: day("27", "00:15"),
+  },
+  { vessel: V.staleDuplicate, at: day("27", "00:20"), lat: 62, lon: -6 },
 
   // A registered non-fishing type at fishing speed, right on scenario 1's cell.
   { vessel: V.nonFishingType, at: day("01", "00:00"), lat: 62.01, lon: -6.75 },
@@ -959,6 +975,19 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
     const first = expected.map(([, pts]) => [V.duplicateFirst, pts] as const);
     expect(await tracks("24", bbox)).toEqual(first);
     expect(await tracks("24", bbox, 60)).toEqual(first);
+  });
+
+  test("tracks: the latest-ingested fix decides the band before off-band fixes drop", async () => {
+    const bbox: ActivityBbox = [-6.02, 61.9, -5.99, 62.1];
+    expect(await tracks("27", bbox)).toEqual([
+      [
+        V.staleDuplicate,
+        [
+          ["00:00", -6, 62],
+          ["00:20", -6, 62],
+        ],
+      ],
+    ]);
   });
 
   test("tracks: the query carries its result limits, and a real refusal is 422 too_many_points", async () => {

@@ -565,11 +565,10 @@ export function buildActivityTracksQuery(
 ): BuiltQuery {
   const band = bandFilter(speedBandGroups(req.types));
   const minRunSeconds = req.minRunSeconds ?? ACTIVITY_DEFAULT_MIN_RUN_SECONDS;
-  // Off, `fx` holds in-band fixes only; on, every registry fix with its band flag.
-  const fixFilter =
-    minRunSeconds > 0
-      ? "AND vessel_id IN (SELECT vessel_id FROM reg)"
-      : `AND ${band.predicate}`;
+  // `fx` picks the latest-ingested fix per instant first, then (without a
+  // minimum) keeps it only if in band: filtering first would let an older
+  // in-band version stand in for a newer off-band one.
+  const inBandOnly = minRunSeconds > 0 ? "" : "HAVING tupleElement(p, 3) = 1";
   const window = inWindow("from", "to");
   const inBbox = (lon: string, lat: string) =>
     `${lon} >= {minLon:Float64} AND ${lon} <= {maxLon:Float64}
@@ -596,8 +595,9 @@ export function buildActivityTracksQuery(
         WHERE ${window}
           AND ${inBbox("longitude", "latitude")}
           AND ${band.predicate})
-      ${fixFilter}
+      AND vessel_id IN (SELECT vessel_id FROM reg)
     GROUP BY vessel_id, event_time
+    ${inBandOnly}
   ),
   stepped AS (
     SELECT vessel_id, event_time, tupleElement(p, 1) AS la,
