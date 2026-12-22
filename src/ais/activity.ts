@@ -181,13 +181,30 @@ function badRequest(error: string): ActivityError {
 const ISO_INSTANT =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 
+/**
+ * Is the `YYYY-MM-DD` this starts with a day the calendar has? `Date.parse`
+ * rolls 2025-02-30 over to March 2 rather than refusing it.
+ */
+function isCalendarDate(value: string): boolean {
+  const [y, m, d] = value.slice(0, 10).split("-").map(Number) as [
+    number,
+    number,
+    number,
+  ];
+  const date = new Date(Date.UTC(y, m - 1, d));
+  return date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+}
+
 function parseInstant(
   raw: string | null,
   name: string,
 ): number | ActivityError {
   const value = raw?.trim();
   if (!value) return badRequest(`${name} is required (ISO-8601 UTC instant)`);
-  const ms = ISO_INSTANT.test(value) ? Date.parse(value) : Number.NaN;
+  const ms =
+    ISO_INSTANT.test(value) && isCalendarDate(value)
+      ? Date.parse(value)
+      : Number.NaN;
   if (Number.isNaN(ms)) {
     return badRequest(
       `${name} must be an ISO-8601 instant, e.g. 2025-09-10T00:00:00Z`,
@@ -224,7 +241,9 @@ function parseWindow(
 
 function parseBbox(raw: string | null): ActivityBbox | null | ActivityError {
   if (raw == null) return null;
-  const parts = raw.split(",").map((s) => Number(s.trim()));
+  const texts = raw.split(",").map((s) => s.trim());
+  // `Number("")` is 0: a blank part must not become a boundary at 0°.
+  const parts = texts.map((s) => (s ? Number(s) : Number.NaN));
   if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
     return badRequest(
       "bbox must be 4 numbers: minLon,minLat,maxLon,maxLat (degrees)",
