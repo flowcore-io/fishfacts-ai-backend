@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.19.0](https://github.com/flowcore-io/fishfacts-ai-backend/compare/v2.18.0...v2.19.0) (2026-12-22)
+
+
+### Features
+
+* **activity:** tracks for any window, in FishFacts' track-file shape ([#218](https://github.com/flowcore-io/fishfacts-ai-backend/issues/218)) ([496f3a7](https://github.com/flowcore-io/fishfacts-ai-backend/commit/496f3a70a0f04523b3e58daaac902cec0099028b))
+
 ## [2.18.0](https://github.com/flowcore-io/fishfacts-ai-backend/compare/v2.17.0...v2.18.0) (2026-12-09)
 
 
