@@ -29,6 +29,10 @@ import {
   type ActivityHoverRequest,
   ClickhouseActivitySource,
 } from "../../src/ais/activity-source";
+import {
+  ACTIVITY_TRACKS_MIN_TOLERANCE_DEG,
+  type ActivityTrackRow,
+} from "../../src/ais/activity-tracks";
 import { runClickhouseMigrations } from "../../src/ais/clickhouse-migrate";
 import type { Env } from "../../src/env";
 
@@ -577,5 +581,102 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
   test("a pelagic vessel at 8 kn is steaming: no cell, no hover row", async () => {
     expect((await cells("10", null)).size).toBe(0);
     expect(await hover([dayWindow("10")], 62.025, -6.75, 1)).toEqual([]);
+  });
+
+  /** Runs per vessel as `[vesselId, [[HH:MM, lon, lat], …]]`, in start order. */
+  async function tracks(
+    d: string,
+    bbox: ActivityBbox,
+    minRunSeconds = 0,
+    tolerance = ACTIVITY_TRACKS_MIN_TOLERANCE_DEG,
+  ) {
+    const rows: ActivityTrackRow[] = await source.getActivityTracks({
+      ...dayWindow(d),
+      bbox,
+      flags: FLAGS,
+      types: TYPES,
+      tolerance,
+      minRunSeconds,
+    });
+    const hhmm = (s: number | string) =>
+      new Date(Number(s) * 1000).toISOString().slice(11, 16);
+    return rows
+      .map(
+        ([id, , , , pts]) =>
+          [
+            Number(id),
+            pts.map(([t, lon, lat]) => [hhmm(t), lon, lat]),
+          ] as const,
+      )
+      .sort(
+        (a, b) =>
+          a[0] - b[0] ||
+          String(a[1][0]?.[0]).localeCompare(String(b[1][0]?.[0])),
+      );
+  }
+
+  const FAROES: ActivityBbox = [-8, 61.5, -6, 62.5];
+
+  test("tracks: runs split at the gap rule; a fix shared by a cell keeps the first; first and last kept", async () => {
+    // 00:00–00:50 (the out-of-band 00:15 fix dropped, 00:10's duplicate
+    // folded), then the 31-min hole, then 01:21–01:26. The cargo vessel is
+    // not a fishing type.
+    expect(await tracks("01", FAROES)).toEqual([
+      [
+        V.gapRule,
+        [
+          ["00:00", -6.75, 62.01],
+          ["00:10", -6.75, 62.01],
+          ["00:50", -6.75, 62.01],
+        ],
+      ],
+      [
+        V.gapRule,
+        [
+          ["01:21", -6.75, 62.01],
+          ["01:26", -6.75, 62.01],
+        ],
+      ],
+    ]);
+  });
+
+  test("tracks: a run touching the bbox comes back whole, outside fixes included", async () => {
+    expect(await tracks("02", NA)).toEqual([
+      [
+        V.leavesAndReturns,
+        [
+          ["00:00", 0.05, 55.01],
+          ["00:10", 0.05, 54.97],
+          ["00:20", 0.05, 55.01],
+        ],
+      ],
+    ]);
+    expect(await tracks("02", FAROES)).toEqual([]);
+  });
+
+  test("tracks: the minimum run drops the short run and splits at an observed transit", async () => {
+    const [short, long] = await tracks("09", FAROES);
+    expect(short?.[1].map(([t]) => t)).toEqual(["00:00", "00:10", "00:20"]);
+    expect(long?.[1].map(([t]) => t)).toEqual(["01:00", "01:10", "01:40"]);
+    expect(
+      (await tracks("09", FAROES, 30 * 60)).map(([, pts]) => pts[0]?.[0]),
+    ).toEqual(["01:00"]);
+
+    // Off: the 8 kn fix is dropped and the 20-min step joins one run.
+    expect(await tracks("13", FAROES)).toHaveLength(1);
+    const split = await tracks("13", FAROES, 3 * 60 * 60);
+    expect(split).toHaveLength(1);
+    expect(split[0]?.[1][0]).toEqual(["02:20", -6.75, 62.01]);
+  });
+
+  test("tracks: a coarser tolerance folds more, never the ends", async () => {
+    const fine = await tracks("11", [-8, 61.5, -7.5, 62.5]);
+    expect(fine).toHaveLength(1);
+    // Every fix at one spot: start, one per cell, end.
+    expect(fine[0]?.[1].map(([t]) => t)).toEqual(["06:00", "06:10", "08:00"]);
+  });
+
+  test("tracks: steaming draws nothing", async () => {
+    expect(await tracks("10", FAROES)).toEqual([]);
   });
 });

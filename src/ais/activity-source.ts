@@ -37,6 +37,7 @@ import {
   type ActivityHoverRow,
   type ActivityWindow,
 } from "./activity";
+import type { ActivityTrackRow } from "./activity-tracks";
 
 /** ClickHouse's own budget for one activity query; over it is `504 upstream_timeout`. */
 export const ACTIVITY_QUERY_BUDGET_SECONDS = 30;
@@ -67,6 +68,25 @@ export type ActivityHoverRequest = {
   /** Off (`ACTIVITY_DEFAULT_MIN_RUN_SECONDS`) unless given. */
   minRunSeconds?: number;
 };
+
+export type ActivityTracksRequest = {
+  from: string;
+  to: string;
+  bbox: ActivityBbox;
+  flags: string[];
+  types: number[];
+  /** Grid de-duplication step, degrees (activity-tracks.ts:activityTracksTolerance). */
+  tolerance: number;
+  /** Off (`ACTIVITY_DEFAULT_MIN_RUN_SECONDS`) unless given. */
+  minRunSeconds?: number;
+};
+
+/**
+ * ClickHouse's memory cap for one tracks query. The spike measured 0.3–0.7 GB
+ * for 90 days of a z6–z7 view; over this the query is refused (504) rather
+ * than starve the heatmap on the same 3-core box.
+ */
+export const ACTIVITY_TRACKS_MAX_MEMORY_BYTES = 3_000_000_000;
 
 export type RegistryRow = {
   vessel_id: number;
@@ -460,12 +480,117 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
   };
 }
 
+/**
+ * The tracks query for one window. Exported so tests can guard what reaches prod.
+ *
+ * Runs are the heatmap's (`buildActivityCellsQuery`): the same band, gap rule
+ * and minimum, computed over each candidate vessel's WHOLE in-window track,
+ * so a run is never cut by the bbox. The bbox picks the candidate vessels
+ * (an in-band fix inside it) and then the runs (at least one fix inside);
+ * a picked run is returned whole, so its first and last time are its own.
+ *
+ * Thinning starts here: within a run, fixes are folded to one per
+ * `tolerance` grid cell (the first fix there), except the run's first and
+ * last fix, which are always kept. Douglas–Peucker then runs in TypeScript.
+ */
+export function buildActivityTracksQuery(
+  req: ActivityTracksRequest,
+): BuiltQuery {
+  const band = bandFilter(speedBandGroups(req.types));
+  const minRunSeconds = req.minRunSeconds ?? ACTIVITY_DEFAULT_MIN_RUN_SECONDS;
+  const track = runTrack(minRunSeconds, band.predicate, "vessel_id");
+  // Off, `fx` holds in-band fixes only; on, every registry fix with its band flag.
+  const inBand = minRunSeconds > 0 ? "tupleElement(p, 3)" : "toUInt8(1)";
+  const window =
+    "event_time >= {from:DateTime64(3)} AND event_time < {to:DateTime64(3)}";
+  const inBbox = (lon: string, lat: string) =>
+    `${lon} >= {minLon:Float64} AND ${lon} <= {maxLon:Float64}
+        AND ${lat} >= {minLat:Float64} AND ${lat} <= {maxLat:Float64}`;
+  const query = `
+  WITH
+  ${REGISTRY_CTE},
+  fx AS (
+    SELECT vessel_id, event_time, ${track.points} AS p
+    FROM ais_position_fixes
+    WHERE ${window}
+      AND vessel_id IN (
+        SELECT DISTINCT vessel_id FROM ais_position_fixes
+        WHERE ${window}
+          AND ${inBbox("longitude", "latitude")}
+          AND ${band.predicate})
+      ${track.filter}
+    GROUP BY vessel_id, event_time
+  ),
+  credited AS (
+    SELECT vessel_id, event_time, tupleElement(p, 1) AS la,
+      tupleElement(p, 2) AS lo, ${inBand} AS in_band, ${track.gap} AS gap_s
+    FROM fx
+  ),
+  runs AS (
+    SELECT *,
+      sum(if(gap_s > 0 AND gap_s <= {maxGap:UInt32}, 0, 1)) OVER (
+        PARTITION BY vessel_id ORDER BY event_time
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+    FROM credited
+  ),
+  kept AS (
+    SELECT *,
+      sum(${CREDIT_SECONDS}) OVER (PARTITION BY vessel_id, run) AS run_s,
+      min(event_time) OVER (PARTITION BY vessel_id, run) AS run_start,
+      max(event_time) OVER (PARTITION BY vessel_id, run) AS run_end,
+      max(toUInt8(${inBbox("lo", "la")})) OVER (PARTITION BY vessel_id, run) AS touches
+    FROM runs
+  ),
+  cells AS (
+    SELECT vessel_id, run,
+      multiIf(event_time = run_start, -1, event_time = run_end, -2, 0) AS edge,
+      toInt64(floor(lo / {tolerance:Float64})) AS cx,
+      toInt64(floor(la / {tolerance:Float64})) AS cy,
+      min(event_time) AS t,
+      argMin(lo, event_time) AS x,
+      argMin(la, event_time) AS y
+    FROM kept
+    WHERE in_band = 1 AND touches = 1
+      ${minRunSeconds > 0 ? "AND run_s >= {minRun:UInt32}" : ""}
+    GROUP BY vessel_id, run, edge, cx, cy
+  ),
+  feat AS (
+    SELECT vessel_id, run,
+      arraySort(v -> v.1, groupArray(
+        (toUInt32(toUnixTimestamp(t)), round(x, 5), round(y, 5)))) AS pts
+    FROM cells
+    GROUP BY vessel_id, run
+    HAVING count() >= 2
+  )
+  SELECT feat.vessel_id, reg.name, reg.flag, reg.type_id, feat.pts
+  FROM feat INNER JOIN reg ON feat.vessel_id = reg.vessel_id`;
+  return {
+    query,
+    query_params: {
+      from: isoToCh(req.from),
+      to: isoToCh(req.to),
+      flags: req.flags,
+      types: req.types,
+      ...band.params,
+      maxGap: ACTIVITY_MAX_GAP_SECONDS,
+      ...(minRunSeconds > 0 ? { minRun: minRunSeconds } : {}),
+      tolerance: req.tolerance,
+      minLon: req.bbox[0],
+      minLat: req.bbox[1],
+      maxLon: req.bbox[2],
+      maxLat: req.bbox[3],
+    },
+  };
+}
+
 /** What the activity routes need from wherever AIS lives. */
 export interface ActivityDataSource {
   /** One window's heatmap: one row per lattice cell, per-vessel minutes inside. */
   getActivityCells(req: ActivityCellsRequest): Promise<ActivityCellRow[]>;
   /** Hover: per (window, vessel) minutes for cells whose centre is in the circle. */
   getHoverRows(req: ActivityHoverRequest): Promise<ActivityHoverRow[]>;
+  /** One window's fishing runs touching the bbox, grid-thinned (activity-tracks.ts). */
+  getActivityTracks(req: ActivityTracksRequest): Promise<ActivityTrackRow[]>;
   /**
    * Can this source answer truthfully right now? `false` makes the routes
    * answer 503 instead of caching an empty past as immutable.
@@ -515,6 +640,21 @@ export class ClickhouseActivitySource implements ActivityDataSource {
       typeId: Number(r.type_id),
       minutes: Number(r.minutes),
     }));
+  }
+
+  async getActivityTracks(
+    req: ActivityTracksRequest,
+  ): Promise<ActivityTrackRow[]> {
+    const built = buildActivityTracksQuery(req);
+    const rs = await this.client.query({
+      ...built,
+      format: "JSONCompactEachRow",
+      clickhouse_settings: {
+        max_execution_time: ACTIVITY_QUERY_BUDGET_SECONDS,
+        max_memory_usage: String(ACTIVITY_TRACKS_MAX_MEMORY_BYTES),
+      },
+    });
+    return (await rs.json()) as ActivityTrackRow[];
   }
 
   /** Ready once a registry snapshot exists: without one every answer is empty. */

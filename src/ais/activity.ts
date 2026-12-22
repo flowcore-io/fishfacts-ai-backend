@@ -127,6 +127,7 @@ export type ActivityErrorCode =
   | "bad_request"
   | "window_too_long"
   | "global_window_too_long"
+  | "too_many_points"
   | "upstream_timeout"
   | "upstream_unavailable";
 

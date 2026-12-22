@@ -21,6 +21,13 @@ import {
 } from "./activity";
 import type { ActivityResponseCache, BuiltBodies } from "./activity-cache";
 import type { ActivityDataSource } from "./activity-source";
+import {
+  type ActivityTracksQuery,
+  TooManyTrackPointsError,
+  activityTracksCacheKey,
+  buildActivityTrackCollection,
+  parseActivityTracksQuery,
+} from "./activity-tracks";
 
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
@@ -57,9 +64,13 @@ class ActivityFailure extends Error {
 export function classifyUpstreamError(error: unknown): ActivityError | null {
   const e = (error ?? {}) as { code?: unknown; type?: unknown };
   const message = error instanceof Error ? error.message : String(error);
+  // 241: over the query's memory cap, which only a long window over a wide
+  // view reaches. Read as "too long", which is what the user can change.
   if (
     e.code === "159" ||
+    e.code === "241" ||
     e.type === "TIMEOUT_EXCEEDED" ||
+    e.type === "MEMORY_LIMIT_EXCEEDED" ||
     /timeout/i.test(message)
   ) {
     return {
@@ -207,6 +218,18 @@ export function createActivityRouter(deps: ActivityRouterDeps): Hono {
     });
   });
 
+  app.get("/tracks", async (c) => {
+    const nowMs = now();
+    const q = parseActivityTracksQuery(new URL(c.req.url).searchParams, nowMs);
+    if ("code" in q) return badParams(c, q);
+    return respond(c, {
+      key: activityTracksCacheKey(q),
+      immutable: isImmutableWindow(q.toMs, nowMs),
+      contentType: "application/geo+json",
+      build: () => buildTracks(deps, q, now),
+    });
+  });
+
   app.get("/vessels", async (c) => {
     const nowMs = now();
     const q = parseActivityVesselsQuery(new URL(c.req.url).searchParams, nowMs);
@@ -251,11 +274,55 @@ async function buildHeatmap(
       cached: false,
     }),
   );
+  return gzipWithCachedTail(fresh);
+}
+
+async function buildTracks(
+  deps: ActivityRouterDeps,
+  q: ActivityTracksQuery,
+  now: () => number,
+): Promise<BuiltBodies> {
+  const rows = await deps.source.getActivityTracks({
+    from: q.from,
+    to: q.to,
+    bbox: q.bbox,
+    flags: q.flags,
+    types: q.types,
+    tolerance: q.tolerance,
+    minRunSeconds: q.minRunMinutes * 60,
+  });
+  let collection: ReturnType<typeof buildActivityTrackCollection>;
+  try {
+    collection = buildActivityTrackCollection(rows, {
+      from: q.from,
+      to: q.to,
+      bbox: q.bbox,
+      zoom: q.zoom,
+      tolerance: q.tolerance,
+      minRunMinutes: q.minRunMinutes,
+      generatedAt: new Date(now()).toISOString(),
+      cached: false,
+    });
+  } catch (error) {
+    if (!(error instanceof TooManyTrackPointsError)) throw error;
+    throw new ActivityFailure({
+      status: 422,
+      code: "too_many_points",
+      error: "Too many tracks to draw. Zoom in, or pick a shorter period.",
+    });
+  }
+  return gzipWithCachedTail(JSON.stringify(collection));
+}
+
+/**
+ * The body as built, and the copy later readers get, which says it came from
+ * the cache. Swapping the tail costs one string copy; re-serialising 30 MB of
+ * features would cost more.
+ */
+async function gzipWithCachedTail(fresh: string): Promise<BuiltBodies> {
   if (!fresh.endsWith(FRESH_SUFFIX)) {
     throw new Error("activity body does not end with meta.cached");
   }
-  // The copy later readers get says it came from the cache. Swapping the tail
-  // costs one string copy; re-serialising 30 MB of features would cost more.
   const stored = `${fresh.slice(0, -FRESH_SUFFIX.length)}${STORED_SUFFIX}`;
   const [freshGz, storedGz] = await Promise.all([
     gzipAsync(fresh),

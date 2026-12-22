@@ -753,6 +753,91 @@ export const openApiDocument = {
         },
       },
     },
+    "/api/ais/activity/tracks": {
+      get: {
+        tags: ["AIS"],
+        summary: "Fishing Activity tracks for any window",
+        description:
+          "Fishing runs in FishFacts' own track-file shape (`fishing_roll*d_tracks_*.geojson`): a FeatureCollection of LineStrings, one per run, with `vessel_id`, `vessel_name`, `flag_iso`, `vessel_type_id` and `coord_times` (ISO seconds, one per vertex). A run is the heatmap's: consecutive in-band fixes with no step over 30 min (and at least `minRunMinutes` credited, when given), computed over the vessel's whole in-window track. Runs with at least one fix in `bbox` are returned whole (not clipped). Thinned to `zoom`: one vertex per tolerance cell, then Douglas–Peucker, tolerance max(0.0003418°, 180 / (256 · 2^zoom)); a run's first and last vertex are always kept. Same window, bbox and filter limits as /api/ais/activity; past windows immutable and cached. Gzipped when accepted.",
+        security: [{ FishfactsAuthToken: [] }],
+        parameters: [
+          {
+            name: "from",
+            in: "query",
+            required: true,
+            schema: { type: "string", format: "date-time" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "to",
+            in: "query",
+            required: true,
+            schema: { type: "string", format: "date-time" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "bbox",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+            description:
+              "minLon,minLat,maxLon,maxLat. Required. Over 31 days, at most 2 500 deg².",
+            example: "-14,60,-2,64",
+          },
+          {
+            name: "zoom",
+            in: "query",
+            required: true,
+            schema: { type: "integer", minimum: 0, maximum: 22 },
+            description:
+              "The map zoom the answer is drawn at; sets the thinning",
+            example: 7,
+          },
+          {
+            name: "flags",
+            in: "query",
+            schema: { type: "string" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "types",
+            in: "query",
+            schema: { type: "string" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "minRunMinutes",
+            in: "query",
+            schema: { type: "integer", minimum: 0, default: 0 },
+            description: "As /api/ais/activity; a shorter run is not returned",
+          },
+        ],
+        responses: {
+          "200": {
+            description:
+              "GeoJSON FeatureCollection of LineStrings, plus `meta { from, to, bbox, zoom, tolerance, minRunMinutes, points, generatedAt, cached }`",
+          },
+          "400": {
+            description:
+              "`bad_request`: missing bbox or zoom, or as /api/ais/activity",
+          },
+          "401": {
+            description: "As /api/ais/activity",
+          },
+          "422": {
+            description:
+              "`window_too_long`, `global_window_too_long` (as /api/ais/activity), or `too_many_points` (over 1 500 000 vertices after thinning: zoom in)",
+          },
+          "503": {
+            description: "`upstream_unavailable`, as /api/ais/activity",
+          },
+          "504": {
+            description:
+              "`upstream_timeout`: over the 30 s budget or the query's 3 GB memory cap",
+          },
+        },
+      },
+    },
     "/api/ais/activity/vessels": {
       get: {
         tags: ["AIS"],

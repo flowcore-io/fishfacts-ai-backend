@@ -13,7 +13,9 @@ import type {
   ActivityCellsRequest,
   ActivityDataSource,
   ActivityHoverRequest,
+  ActivityTracksRequest,
 } from "../../src/ais/activity-source";
+import type { ActivityTrackRow } from "../../src/ais/activity-tracks";
 
 const NOW = Date.parse("2026-11-09T12:00:00Z");
 const SEASON =
@@ -24,18 +26,32 @@ const HOVER =
 type Calls = {
   cells: ActivityCellsRequest[];
   hover: ActivityHoverRequest[];
+  tracks: ActivityTracksRequest[];
   ready: number;
 };
+
+const TRACK_ROW: ActivityTrackRow = [
+  "7",
+  "NORDBORG ",
+  "FO",
+  2,
+  [
+    [1759276800, -6.75, 62.01],
+    [1759277400, -6.74, 62.01],
+    [1759278000, -6.73, 62.01],
+  ],
+];
 
 function fakeSource(
   opts: {
     cells?: ActivityCellRow[];
     hover?: ActivityHoverRow[];
+    tracks?: ActivityTrackRow[];
     ready?: boolean;
     fail?: unknown;
   } = {},
 ): { source: ActivityDataSource; calls: Calls } {
-  const calls: Calls = { cells: [], hover: [], ready: 0 };
+  const calls: Calls = { cells: [], hover: [], tracks: [], ready: 0 };
   return {
     calls,
     source: {
@@ -59,6 +75,11 @@ function fakeSource(
             },
           ]
         );
+      },
+      async getActivityTracks(req) {
+        calls.tracks.push(req);
+        if (opts.fail) throw opts.fail;
+        return opts.tracks ?? [TRACK_ROW];
       },
       async isReady() {
         calls.ready++;
@@ -430,5 +451,146 @@ describe("classifyUpstreamError", () => {
       "upstream_unavailable",
     );
     expect(classifyUpstreamError(new Error("Unknown column"))).toBeNull();
+  });
+});
+
+const TRACKS =
+  "/tracks?from=2025-10-01T00:00:00Z&to=2025-10-08T00:00:00Z&bbox=-10,60,-4,63&zoom=7";
+
+describe("GET /api/ais/activity/tracks", () => {
+  test("200 in FishFacts' track-file shape, thinned to the zoom", async () => {
+    const { source, calls } = fakeSource();
+    const res = await makeApp(source).request(TRACKS);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/geo+json");
+    expect(res.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    const body = await res.json();
+    // The middle vertex is on the line: thinned away; times follow the vertices.
+    expect(body.features).toEqual([
+      {
+        type: "Feature",
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [-6.75, 62.01],
+            [-6.73, 62.01],
+          ],
+        },
+        properties: {
+          vessel_id: 7,
+          vessel_name: "NORDBORG",
+          flag_iso: "FO",
+          vessel_type_id: 2,
+          coord_times: ["2025-10-01T00:00:00Z", "2025-10-01T00:20:00Z"],
+        },
+      },
+    ]);
+    expect(body.meta).toMatchObject({
+      bbox: [-10, 60, -4, 63],
+      zoom: 7,
+      points: 2,
+      minRunMinutes: 0,
+      cached: false,
+    });
+    expect(calls.tracks[0]).toMatchObject({
+      from: "2025-10-01T00:00:00.000Z",
+      to: "2025-10-08T00:00:00.000Z",
+      bbox: [-10, 60, -4, 63],
+      tolerance: 180 / (256 * 2 ** 7),
+      minRunSeconds: 0,
+    });
+  });
+
+  test("a repeat is a cache hit; another zoom is its own entry", async () => {
+    const { source, calls } = fakeSource();
+    const app = makeApp(source);
+    await app.request(TRACKS);
+    const again = await app.request(TRACKS);
+    expect((await again.json()).meta.cached).toBe(true);
+    await app.request(TRACKS.replace("zoom=7", "zoom=9"));
+    expect(calls.tracks).toHaveLength(2);
+  });
+
+  test.each([
+    ["no bbox", TRACKS.replace("&bbox=-10,60,-4,63", ""), 400, "bad_request"],
+    ["no zoom", TRACKS.replace("&zoom=7", ""), 400, "bad_request"],
+    ["zoom 23", TRACKS.replace("zoom=7", "zoom=23"), 400, "bad_request"],
+    ["zoom 6.5", TRACKS.replace("zoom=7", "zoom=6.5"), 400, "bad_request"],
+    [
+      "93 days",
+      "/tracks?from=2025-07-01T00:00:00Z&to=2025-10-02T00:00:00Z&bbox=-10,60,-4,63&zoom=7",
+      422,
+      "window_too_long",
+    ],
+    [
+      "60 days over the world",
+      "/tracks?from=2025-08-01T00:00:00Z&to=2025-09-30T00:00:00Z&bbox=-180,-85,180,85&zoom=2",
+      422,
+      "global_window_too_long",
+    ],
+  ])("%s → %i %s", async (_, url, status, code) => {
+    const { source, calls } = fakeSource();
+    const res = await makeApp(source).request(url);
+    expect(await errorOf(res)).toEqual({
+      status,
+      body: { error: expect.any(String), code },
+    });
+    expect(calls.tracks).toHaveLength(0);
+  });
+
+  test("92 days in a regional view and 31 days over the world are fine", async () => {
+    const { source } = fakeSource();
+    const app = makeApp(source);
+    expect(
+      (
+        await app.request(
+          "/tracks?from=2025-07-01T00:00:00Z&to=2025-10-01T00:00:00Z&bbox=-30,55,35,80&zoom=5",
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(
+          "/tracks?from=2025-09-01T00:00:00Z&to=2025-10-02T00:00:00Z&bbox=-180,-85,180,85&zoom=2",
+        )
+      ).status,
+    ).toBe(200);
+  });
+
+  test("too many vertices → 422 too_many_points, not cached", async () => {
+    // 600 000 zig-zags of 3 vertices nothing can thin: 1.8 M vertices.
+    const zigzag: ActivityTrackRow = [
+      1,
+      null,
+      "NO",
+      3,
+      [
+        [1759276800, 0, 0],
+        [1759276900, 1, 0.5],
+        [1759277000, 0, 1],
+      ],
+    ];
+    const rows = Array.from({ length: 600_000 }, () => zigzag);
+    const { source, calls } = fakeSource({ tracks: rows });
+    const app = makeApp(source);
+    for (let i = 0; i < 2; i++) {
+      expect(await errorOf(await app.request(TRACKS))).toEqual({
+        status: 422,
+        body: { error: expect.any(String), code: "too_many_points" },
+      });
+    }
+    expect(calls.tracks).toHaveLength(2);
+  });
+
+  test("over ClickHouse's memory cap reads as a timeout", async () => {
+    const { source } = fakeSource({
+      fail: Object.assign(new Error("Memory limit (for query) exceeded"), {
+        code: "241",
+        type: "MEMORY_LIMIT_EXCEEDED",
+      }),
+    });
+    expect((await makeApp(source).request(TRACKS)).status).toBe(504);
   });
 });

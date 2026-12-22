@@ -168,6 +168,13 @@ hover's vessel list. Code: `src/ais/activity*.ts`, `src/ais/vessel-registry.ts`.
   ≤ 2 500 deg² → 422 `global_window_too_long`; ClickHouse budget 30 s → 504.
   Hover `windows` must not overlap → 400. Auth is the `X-Auth-Token` header
   only.
+- **Tracks (`/api/ais/activity/tracks`).** The same runs as the heatmap, in
+  FishFacts' track-file shape, for the windows their files don't cover. `bbox`
+  and `zoom` are required: runs touching the bbox come back whole (never
+  clipped, so a card's hours are true), thinned to about half a pixel at the
+  zoom (grid fold in SQL, then Douglas–Peucker; ends always kept). Same window
+  and bbox gates as the heatmap, plus `422 too_many_points` over 1.5 M
+  vertices and a 3 GB ClickHouse memory cap (→ 504).
 - **Executed SQL tests.** `test/ais/activity-source.clickhouse.test.ts` runs
   both queries on a real ClickHouse when `TEST_CLICKHOUSE_URL` is set (CI has
   a ClickHouse service); without it the file is skipped.
