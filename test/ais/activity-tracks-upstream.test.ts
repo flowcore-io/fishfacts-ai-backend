@@ -7,6 +7,7 @@
  * whole answer may become a 200, and only a 200 is cached.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { type AddressInfo, createServer } from "node:net";
 import { type ClickHouseClient, createClient } from "@clickhouse/client";
 import { ActivityResponseCache } from "../../src/ais/activity-cache";
 import { createActivityRouter } from "../../src/ais/activity-routes";
@@ -62,6 +63,7 @@ let server: ReturnType<typeof Bun.serve>;
 let client: ClickHouseClient;
 let reply: keyof typeof BODIES = "whole";
 let hits = 0;
+let lastUrl: URL | null = null;
 
 beforeAll(() => {
   server = Bun.serve({
@@ -70,6 +72,7 @@ beforeAll(() => {
     async fetch(req) {
       await req.text();
       hits++;
+      lastUrl = new URL(req.url);
       const r = BODIES[reply] as Reply;
       return new Response(r.body, {
         status: r.status ?? 200,
@@ -89,8 +92,8 @@ afterAll(async () => {
   server.stop(true);
 });
 
-function makeApp() {
-  const source = new ClickhouseActivitySource(client);
+function makeApp(on: ClickHouseClient = client) {
+  const source = new ClickhouseActivitySource(on);
   source.isReady = async () => true;
   const cache = new ActivityResponseCache({
     store: null,
@@ -123,6 +126,27 @@ describe("tracks over a real ClickHouse client, bodies ClickHouse did not finish
       features: 2,
     });
     expect((await get(app)).cache).toBe("memory");
+  });
+
+  test("the query carries its budget, memory cap and result limits", async () => {
+    reply = "whole";
+    await get(makeApp());
+    const settings = Object.fromEntries(
+      [
+        "max_execution_time",
+        "max_memory_usage",
+        "max_result_rows",
+        "max_result_bytes",
+        "result_overflow_mode",
+      ].map((k) => [k, lastUrl?.searchParams.get(k)]),
+    );
+    expect(settings).toEqual({
+      max_execution_time: "30",
+      max_memory_usage: "3000000000",
+      max_result_rows: "750000",
+      max_result_bytes: "90000000",
+      result_overflow_mode: "throw",
+    });
   });
 
   test.each([
@@ -170,4 +194,62 @@ describe("tracks over a real ClickHouse client, bodies ClickHouse did not finish
       expect(hits - before).toBe(2);
     },
   );
+});
+
+describe("tracks over a real ClickHouse client, a connection that breaks", () => {
+  test("closed mid-body after HTTP 200 → 504, never cached; the retry rebuilds", async () => {
+    let whole = false;
+    let hits = 0;
+    const raw = createServer((socket) => {
+      socket.once("data", () => {
+        hits++;
+        const body = whole
+          ? (BODIES.whole?.body ?? "")
+          : `{${META},"data":[${ROW_A},`;
+        const head = [
+          "HTTP/1.1 200 OK",
+          "Content-Type: application/json; charset=UTF-8",
+          "X-ClickHouse-Format: JSONCompact",
+          "Transfer-Encoding: chunked",
+        ].join("\r\n");
+        const size = Buffer.byteLength(body).toString(16);
+        socket.write(`${head}\r\n\r\n${size}\r\n${body}\r\n`);
+        if (whole) socket.end("0\r\n\r\n");
+        else setTimeout(() => socket.destroy(), 20);
+      });
+    });
+    await new Promise<void>((r) => raw.listen(0, "127.0.0.1", r));
+    const port = (raw.address() as AddressInfo).port;
+    const on = createClient({ url: `http://127.0.0.1:${port}` });
+    try {
+      const app = makeApp(on);
+      expect(await get(app)).toMatchObject({
+        status: 504,
+        code: "upstream_timeout",
+      });
+      expect(await get(app)).toMatchObject({ status: 504 });
+      whole = true;
+      expect(await get(app)).toMatchObject({ status: 200, cache: "built" });
+      expect(hits).toBe(3);
+    } finally {
+      await on.close();
+      raw.close();
+    }
+  });
+
+  test("a query that cannot be opened (connection refused) stays 503", async () => {
+    const closed = createServer();
+    await new Promise<void>((r) => closed.listen(0, "127.0.0.1", r));
+    const port = (closed.address() as AddressInfo).port;
+    await new Promise<void>((r) => closed.close(() => r()));
+    const on = createClient({ url: `http://127.0.0.1:${port}` });
+    try {
+      expect(await get(makeApp(on))).toMatchObject({
+        status: 503,
+        code: "upstream_unavailable",
+      });
+    } finally {
+      await on.close();
+    }
+  });
 });

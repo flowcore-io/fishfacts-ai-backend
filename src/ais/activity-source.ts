@@ -533,12 +533,22 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
  * dropped before runs are formed, as the heatmap does; with one, an off-band
  * fix ends the run.
  *
+ * Two fixes at one instant (pre-merge duplicates, two sources) are one: the
+ * latest ingested wins (`argMax` by ingest time, then source id), with or
+ * without a minimum, as clickhouse-repository.ts reads fixes. The candidate
+ * scan reads raw fixes, so it is a superset of the vessels whose chosen fix
+ * is in the bbox; the per-run bbox test decides.
+ *
+ * Time is the stored milliseconds, never second boundaries: the gap rule,
+ * the credit, the minimum and the jump speed all use the elapsed time
+ * between the two fixes. (The heatmap still counts second boundaries.)
+ *
  * One rule more than the heatmap: a step faster than
  * `ACTIVITY_TRACKS_MAX_STEP_KNOTS` between two consecutive fixes (or two
- * fixes in the same second over a cable apart) is a bad position, and ends
- * the run just as a step over the gap rule does, crediting nothing. It is
- * judged on the ORIGINAL fixes, before any thinning, so every zoom sees the
- * same runs. Each resulting piece is then a run of its own: its credit, the
+ * fixes at one instant over a cable apart) is a bad position, and ends the
+ * run just as a step over the gap rule does, crediting nothing. It is judged
+ * on the ORIGINAL fixes, before any thinning, so every zoom sees the same
+ * runs. Each resulting piece is then a run of its own: its credit, the
  * minimum, its bbox contact and its first and last fix are its own.
  *
  * The bbox picks the candidate vessels (an in-band fix inside it) and then
@@ -555,15 +565,20 @@ export function buildActivityTracksQuery(
 ): BuiltQuery {
   const band = bandFilter(speedBandGroups(req.types));
   const minRunSeconds = req.minRunSeconds ?? ACTIVITY_DEFAULT_MIN_RUN_SECONDS;
-  const track = runTrack(minRunSeconds, band.predicate, "vessel_id");
   // Off, `fx` holds in-band fixes only; on, every registry fix with its band flag.
-  const inBand = minRunSeconds > 0 ? "tupleElement(p, 3)" : "toUInt8(1)";
+  const fixFilter =
+    minRunSeconds > 0
+      ? "AND vessel_id IN (SELECT vessel_id FROM reg)"
+      : `AND ${band.predicate}`;
   const window = inWindow("from", "to");
   const inBbox = (lon: string, lat: string) =>
     `${lon} >= {minLon:Float64} AND ${lon} <= {maxLon:Float64}
         AND ${lat} >= {minLat:Float64} AND ${lat} <= {maxLat:Float64}`;
-  // The previous fix of the vessel, over the same frame as the gap's lag.
-  const previous = (expr: string) => `lagInFrame(${expr}, 1, ${expr}) OVER (
+  // The vessel's previous fix (`fallback` on its first).
+  const previous = (
+    expr: string,
+    fallback = expr,
+  ) => `lagInFrame(${expr}, 1, ${fallback}) OVER (
         PARTITION BY vessel_id ORDER BY event_time
         ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)`;
   const cell = (deg: string) => `toInt64(floor(${deg} / {tolerance:Float64}))`;
@@ -571,7 +586,9 @@ export function buildActivityTracksQuery(
   WITH
   ${REGISTRY_CTE},
   fx AS (
-    SELECT vessel_id, event_time, ${track.points} AS p
+    SELECT vessel_id, event_time,
+      argMax((latitude, longitude, toUInt8(ifNull(${band.predicate}, 0))),
+        (ingest_time, source_id)) AS p
     FROM ais_position_fixes
     WHERE ${window}
       AND vessel_id IN (
@@ -579,16 +596,17 @@ export function buildActivityTracksQuery(
         WHERE ${window}
           AND ${inBbox("longitude", "latitude")}
           AND ${band.predicate})
-      ${track.filter}
+      ${fixFilter}
     GROUP BY vessel_id, event_time
   ),
   stepped AS (
     SELECT vessel_id, event_time, tupleElement(p, 1) AS la,
-      tupleElement(p, 2) AS lo, ${inBand} AS in_band, ${track.gap} AS step_gap_s,
+      tupleElement(p, 2) AS lo, tupleElement(p, 3) AS in_band,
+      ${previous("tupleElement(p, 3)", "toUInt8(0)")} AS prev_in_band,
       ${previous("tupleElement(p, 1)")} AS prev_la,
       ${previous("tupleElement(p, 2)")} AS prev_lo,
-      toInt64(toUnixTimestamp(event_time))
-        - toInt64(toUnixTimestamp(${previous("event_time")})) AS step_s
+      toUnixTimestamp64Milli(event_time)
+        - toUnixTimestamp64Milli(${previous("event_time")}) AS step_ms
     FROM fx
   ),
   credited AS (
@@ -597,22 +615,24 @@ export function buildActivityTracksQuery(
         pow(sin(radians(la - prev_la) / 2), 2)
         + cos(radians(prev_la)) * cos(radians(la))
           * pow(sin(radians(lo - prev_lo) / 2), 2)))) AS step_nm,
-      if(step_s > 0, step_nm * 3600 > {maxKnots:Float64} * step_s,
+      if(step_ms > 0, step_nm * 3600000 > {maxKnots:Float64} * step_ms,
         step_nm > {sameSecondNm:Float64}) AS jump,
-      if(jump, 0, step_gap_s) AS gap_s,
+      in_band = 1 AND prev_in_band = 1 AND step_ms <= {maxGapMs:Int64}
+        AND NOT jump AS continues,
+      if(continues, step_ms, 0) AS credit_ms,
       ${cell("lo")} != ${cell("prev_lo")} OR ${cell("la")} != ${cell("prev_la")} AS new_cell
     FROM stepped
   ),
   runs AS (
     SELECT *,
-      sum(if(gap_s > 0 AND gap_s <= {maxGap:UInt32}, 0, 1)) OVER (
+      sum(if(continues, 0, 1)) OVER (
         PARTITION BY vessel_id ORDER BY event_time
         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
     FROM credited
   ),
   kept AS (
     SELECT *,
-      sum(${CREDIT_SECONDS}) OVER (PARTITION BY vessel_id, run) AS run_s,
+      sum(credit_ms) OVER (PARTITION BY vessel_id, run) AS run_ms,
       min(event_time) OVER (PARTITION BY vessel_id, run) AS run_start,
       max(event_time) OVER (PARTITION BY vessel_id, run) AS run_end,
       max(toUInt8(${inBbox("lo", "la")})) OVER (PARTITION BY vessel_id, run) AS touches
@@ -624,7 +644,7 @@ export function buildActivityTracksQuery(
         (toUInt32(toUnixTimestamp(event_time)), round(lo, 5), round(la, 5)))) AS pts
     FROM kept
     WHERE in_band = 1 AND touches = 1
-      ${minRunSeconds > 0 ? "AND run_s >= {minRun:UInt32}" : ""}
+      ${minRunSeconds > 0 ? "AND run_ms >= {minRunMs:Int64}" : ""}
       AND (new_cell OR event_time = run_start OR event_time = run_end)
     GROUP BY vessel_id, run
     HAVING count() >= 2
@@ -639,8 +659,8 @@ export function buildActivityTracksQuery(
       flags: req.flags,
       types: req.types,
       ...band.params,
-      maxGap: ACTIVITY_MAX_GAP_SECONDS,
-      ...(minRunSeconds > 0 ? { minRun: minRunSeconds } : {}),
+      maxGapMs: ACTIVITY_MAX_GAP_SECONDS * 1000,
+      ...(minRunSeconds > 0 ? { minRunMs: minRunSeconds * 1000 } : {}),
       maxKnots: ACTIVITY_TRACKS_MAX_STEP_KNOTS,
       sameSecondNm: ACTIVITY_TRACKS_SAME_SECOND_NM,
       earthNm: EARTH_RADIUS_NM,
@@ -668,8 +688,35 @@ export interface ActivityDataSource {
   isReady(): Promise<boolean>;
 }
 
+/** Server-side limits on one tracks query; tests may lower them. */
+export type ActivityTracksLimits = {
+  maxResultRows: number;
+  maxResultBytes: number;
+};
+
+/** ClickHouse settings for one tracks query: its budget, memory and result limits. */
+export function activityTracksSettings(limits: ActivityTracksLimits) {
+  return {
+    max_execution_time: ACTIVITY_QUERY_BUDGET_SECONDS,
+    max_memory_usage: String(ACTIVITY_TRACKS_MAX_MEMORY_BYTES),
+    max_result_rows: String(limits.maxResultRows),
+    max_result_bytes: String(limits.maxResultBytes),
+    result_overflow_mode: "throw" as const,
+  };
+}
+
 export class ClickhouseActivitySource implements ActivityDataSource {
-  constructor(private readonly client: ClickHouseClient) {}
+  private readonly tracksLimits: ActivityTracksLimits;
+
+  constructor(
+    private readonly client: ClickHouseClient,
+    opts: { tracksLimits?: ActivityTracksLimits } = {},
+  ) {
+    this.tracksLimits = opts.tracksLimits ?? {
+      maxResultRows: ACTIVITY_TRACKS_MAX_RESULT_ROWS,
+      maxResultBytes: ACTIVITY_TRACKS_MAX_RESULT_BYTES,
+    };
+  }
 
   async getActivityCells(
     req: ActivityCellsRequest,
@@ -716,28 +763,31 @@ export class ClickhouseActivitySource implements ActivityDataSource {
     req: ActivityTracksRequest,
   ): Promise<ActivityTrackRow[]> {
     const built = buildActivityTracksQuery(req);
-    let text: string;
+    let rs: Awaited<ReturnType<ClickHouseClient["query"]>>;
     try {
       // JSONCompact, not JSONCompactEachRow: one framed document that only
       // parses when it arrived whole, with its own row count.
-      const rs = await this.client.query({
+      rs = await this.client.query({
         ...built,
         format: "JSONCompact",
-        clickhouse_settings: {
-          max_execution_time: ACTIVITY_QUERY_BUDGET_SECONDS,
-          max_memory_usage: String(ACTIVITY_TRACKS_MAX_MEMORY_BYTES),
-          max_result_rows: String(ACTIVITY_TRACKS_MAX_RESULT_ROWS),
-          max_result_bytes: String(ACTIVITY_TRACKS_MAX_RESULT_BYTES),
-          result_overflow_mode: "throw",
-        },
+        clickhouse_settings: activityTracksSettings(this.tracksLimits),
       });
-      text = await rs.text();
     } catch (error) {
-      // Refused before the first byte: an ordinary ClickHouse error.
+      // Refused before the first byte: an ordinary ClickHouse error. Any
+      // other failure to open the query (connection refused…) stays as is.
       if ((error as { code?: unknown })?.code === CH_TOO_MANY_ROWS_OR_BYTES) {
         throw new TooManyTrackPointsError(null);
       }
       throw error;
+    }
+    let text: string;
+    try {
+      text = await rs.text();
+    } catch {
+      // The 200 had started: whatever broke the body, the answer is cut short.
+      throw new IncompleteUpstreamAnswerError(
+        "ClickHouse tracks answer cut short (connection lost mid-body)",
+      );
     }
     return readTrackRows(text);
   }

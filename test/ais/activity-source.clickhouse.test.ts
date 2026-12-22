@@ -25,6 +25,8 @@ import {
   activityCellIndex,
   mergeHoverRows,
 } from "../../src/ais/activity";
+import { ActivityResponseCache } from "../../src/ais/activity-cache";
+import { createActivityRouter } from "../../src/ais/activity-routes";
 import {
   type ActivityHoverRequest,
   ClickhouseActivitySource,
@@ -80,6 +82,12 @@ const V = {
   splitOutside: 20,
   revisit: 21,
   twoZooms: 22,
+  subSecondJump: 23,
+  subSecondStep: 24,
+  gapBySubSecond: 25,
+  shortBySubSecond: 26,
+  duplicate: 27,
+  duplicateFirst: 28,
 } as const;
 
 type Fix = {
@@ -88,6 +96,8 @@ type Fix = {
   lat: number;
   lon: number;
   speed?: number | null;
+  /** Defaults to `at`. */
+  ingest?: string;
 };
 
 let sourceId = 0;
@@ -100,7 +110,9 @@ function row(f: Fix) {
     longitude: f.lon,
     speed: f.speed === undefined ? KN : f.speed,
     event_time: t,
-    ingest_time: t,
+    ingest_time: f.ingest
+      ? new Date(f.ingest).toISOString().replace("T", " ").replace("Z", "")
+      : t,
     observed_at: t,
     source: "test",
   };
@@ -355,6 +367,43 @@ const FIXES: Fix[] = [
     lat: 62.01,
     lon: -6.76 + 0.01 * i,
   })),
+
+  // The second cold review's elapsed-time cases, at latitude 0: two fixes
+  // each, times in milliseconds.
+  ...(
+    [
+      // 200 ms, 0.0001° (~108 kn): a jump.
+      [V.subSecondJump, "19", "00:00:00.900", 0, "00:00:01.100", 0.0001],
+      // 800 ms within one second, 0.00001° (~2.7 kn): a run.
+      [V.subSecondStep, "20", "00:00:00.100", 0.00001, "00:00:00.900", 0.00002],
+      // 30 min 0.8 s: over the gap rule.
+      [V.gapBySubSecond, "21", "00:00:00.100", 0, "00:30:00.900", 0.001],
+      // 59.9 s: under a one-minute minimum.
+      [V.shortBySubSecond, "22", "00:00:00.100", 0, "00:01:00.000", 0.001],
+    ] as const
+  ).flatMap(([vessel, d, t1, lon1, t2, lon2]) => [
+    { vessel, at: `2025-10-${d}T${t1}Z`, lat: 0, lon: lon1 },
+    { vessel, at: `2025-10-${d}T${t2}Z`, lat: 0, lon: lon2 },
+  ]),
+
+  // The second cold review's duplicates: two fixes at 00:10, the later
+  // ingested one the only fix inside the bbox [-6.005, 61, -5.99, 63]. Day 23
+  // inserts it second (higher source id), as the review did; day 24 first
+  // (lower source id), so ingest time, not source id, must decide.
+  ...(
+    [
+      [V.duplicate, "23", false],
+      [V.duplicateFirst, "24", true],
+    ] as const
+  ).flatMap(([vessel, d, laterFirst]) => {
+    const older = { vessel, at: day(d, "00:10"), lat: 62, lon: -6.01 };
+    const later = { ...older, lon: -6.0, ingest: day(d, "00:15") };
+    return [
+      { vessel, at: day(d, "00:00"), lat: 62, lon: -6.01 },
+      ...(laterFirst ? [later, older] : [older, later]),
+      { vessel, at: day(d, "00:20"), lat: 62, lon: -6.01 },
+    ];
+  }),
 
   // A registered non-fishing type at fishing speed, right on scenario 1's cell.
   { vessel: V.nonFishingType, at: day("01", "00:00"), lat: 62.01, lon: -6.75 },
@@ -817,7 +866,7 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
       tolerance: activityTracksTolerance(zoom),
       minRunSeconds,
     });
-    return buildActivityTrackCollection(rows, {
+    const body = await buildActivityTrackCollection(rows, {
       ...dayWindow(d),
       bbox,
       zoom,
@@ -825,7 +874,8 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
       minRunMinutes: minRunSeconds / 60,
       generatedAt: "2026-12-22T00:00:00.000Z",
       cached: false,
-    }).features.map(
+    });
+    return body.features.map(
       (f) =>
         [
           f.properties.vessel_id,
@@ -869,6 +919,78 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
     expect(await drawn("17", bbox, 12)).toEqual([
       [V.revisit, ["00:00", "00:20", "00:30", "00:40"]],
     ]);
+  });
+
+  test("tracks: steps are elapsed milliseconds, not second boundaries", async () => {
+    const equator: ActivityBbox = [-1, -1, 1, 1];
+    // 200 ms across a second boundary at ~108 kn: a jump, two lone fixes.
+    expect(await tracks("19", equator)).toEqual([]);
+    // 800 ms inside one second at ~2.7 kn: one run.
+    expect(await tracks("20", equator)).toEqual([
+      [
+        V.subSecondStep,
+        [
+          ["00:00", 0.00001, 0],
+          ["00:00", 0.00002, 0],
+        ],
+      ],
+    ]);
+    // 30 min 0.8 s is over the gap rule.
+    expect(await tracks("21", equator)).toEqual([]);
+    // 59.9 s of credit is under a one-minute minimum; without one it is a run.
+    expect(await tracks("22", equator, 60)).toEqual([]);
+    expect(await tracks("22", equator)).toHaveLength(1);
+  });
+
+  test("tracks: duplicate fixes resolve to the latest ingested, with or without a minimum", async () => {
+    const bbox: ActivityBbox = [-6.005, 61, -5.99, 63];
+    const expected: Array<readonly [number, Array<Array<string | number>>]> = [
+      [
+        V.duplicate,
+        [
+          ["00:00", -6.01, 62],
+          ["00:10", -6, 62],
+          ["00:20", -6.01, 62],
+        ],
+      ],
+    ];
+    expect(await tracks("23", bbox)).toEqual(expected);
+    expect(await tracks("23", bbox, 60)).toEqual(expected);
+    const first = expected.map(([, pts]) => [V.duplicateFirst, pts] as const);
+    expect(await tracks("24", bbox)).toEqual(first);
+    expect(await tracks("24", bbox, 60)).toEqual(first);
+  });
+
+  test("tracks: the query carries its result limits, and a real refusal is 422 too_many_points", async () => {
+    const request = (limits: {
+      maxResultRows: number;
+      maxResultBytes: number;
+    }) => {
+      const limited = new ClickhouseActivitySource(client as ClickHouseClient, {
+        tracksLimits: limits,
+      });
+      const cache = new ActivityResponseCache({
+        store: null,
+        memoryMaxBytes: 10_000_000,
+        mutableTtlMs: 300_000,
+      });
+      return createActivityRouter({ source: limited, cache }).request(
+        `/tracks?from=${day("01", "00:00")}&to=${day("02", "00:00")}&bbox=${FAROES.join(",")}&zoom=12`,
+      );
+    };
+    // Day 1 has two runs.
+    const ok = await request({ maxResultRows: 2, maxResultBytes: 1_000_000 });
+    expect(ok.status).toBe(200);
+    for (const limits of [
+      { maxResultRows: 1, maxResultBytes: 1_000_000 },
+      { maxResultRows: 1_000, maxResultBytes: 64 },
+    ]) {
+      const res = await request(limits);
+      expect({ status: res.status, code: (await res.json()).code }).toEqual({
+        status: 422,
+        code: "too_many_points",
+      });
+    }
   });
 
   test("windows are UTC whatever the session's timezone", async () => {
