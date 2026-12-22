@@ -540,16 +540,26 @@ describe("GET /api/ais/activity/tracks", () => {
     expect(calls.tracks).toHaveLength(0);
   });
 
-  test("92 days in a regional view and 31 days over the world are fine", async () => {
+  test("92 days in a country view and 31 days over the world are fine; 92 days over the North Atlantic is not", async () => {
     const { source } = fakeSource();
     const app = makeApp(source);
     expect(
       (
         await app.request(
-          "/tracks?from=2025-07-01T00:00:00Z&to=2025-10-01T00:00:00Z&bbox=-30,55,35,80&zoom=5",
+          "/tracks?from=2025-07-01T00:00:00Z&to=2025-10-01T00:00:00Z&bbox=-10,60,30,80&zoom=6",
         )
       ).status,
     ).toBe(200);
+    expect(
+      await errorOf(
+        await app.request(
+          "/tracks?from=2025-07-01T00:00:00Z&to=2025-10-01T00:00:00Z&bbox=-30,55,35,80&zoom=5",
+        ),
+      ),
+    ).toEqual({
+      status: 422,
+      body: { error: expect.any(String), code: "global_window_too_long" },
+    });
     expect(
       (
         await app.request(

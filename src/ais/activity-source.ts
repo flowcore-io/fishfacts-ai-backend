@@ -654,7 +654,16 @@ export class ClickhouseActivitySource implements ActivityDataSource {
         max_memory_usage: String(ACTIVITY_TRACKS_MAX_MEMORY_BYTES),
       },
     });
-    return (await rs.json()) as ActivityTrackRow[];
+    const rows = (await rs.json()) as unknown[];
+    // An error after the first bytes (the 30 s budget, the memory cap) comes
+    // as text inside a 200 body, so a row that is not one run means the
+    // answer was cut short. Never shape or cache half an answer.
+    if (!rows.every((r) => Array.isArray(r) && r.length === 5)) {
+      throw new Error(
+        "ClickHouse tracks answer cut short (timeout or error mid-stream)",
+      );
+    }
+    return rows as ActivityTrackRow[];
   }
 
   /** Ready once a registry snapshot exists: without one every answer is empty. */

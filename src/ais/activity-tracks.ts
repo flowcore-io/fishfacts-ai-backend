@@ -18,10 +18,12 @@
  * about half a pixel, never finer than FishFacts' own files.
  */
 import {
+  ACTIVITY_MAX_GLOBAL_WINDOW_DAYS,
   ACTIVITY_RULES_VERSION,
   type ActivityBbox,
   type ActivityError,
   type ActivityQuery,
+  bboxAreaDeg2,
   parseActivityQuery,
 } from "./activity";
 
@@ -37,6 +39,15 @@ export const ACTIVITY_TRACKS_MAX_ZOOM = 22;
  * file is 2.6 M vertices worldwide and draws, slowly.
  */
 export const ACTIVITY_TRACKS_MAX_POINTS = 1_500_000;
+
+/**
+ * Over 31 days, the largest bbox (deg²) tracks are drawn for: about a country
+ * at zoom 6. Measured on prod 2026-12-22 for 92 days (Sep–Nov): ~350 deg² took
+ * 2.8–5.9 s and 0.7 GB in ClickHouse, 800 deg² 4.7–13.9 s and 1.0–1.3 GB, and
+ * the North Atlantic at zoom 5 (~1 150 deg²) 27–31 s and 2.1–2.7 GB, over the
+ * 30 s budget. Up to 31 days any bbox is fine (the world, 30 days: 3.1 s).
+ */
+export const ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2 = 800;
 
 export type ActivityTracksQuery = ActivityQuery & {
   bbox: ActivityBbox;
@@ -79,9 +90,20 @@ export function parseActivityTracksQuery(
   }
   const q = parseActivityQuery(params, nowMs);
   if ("code" in q) return q;
+  const bbox = q.bbox as ActivityBbox;
+  if (
+    q.toMs - q.fromMs > ACTIVITY_MAX_GLOBAL_WINDOW_DAYS * 86_400_000 &&
+    bboxAreaDeg2(bbox) > ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2
+  ) {
+    return {
+      status: 422,
+      code: "global_window_too_long",
+      error: `Tracks over ${ACTIVITY_MAX_GLOBAL_WINDOW_DAYS} days need a bbox of at most ${ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2} deg²`,
+    };
+  }
   return {
     ...q,
-    bbox: q.bbox as ActivityBbox,
+    bbox,
     zoom,
     tolerance: activityTracksTolerance(zoom),
   };

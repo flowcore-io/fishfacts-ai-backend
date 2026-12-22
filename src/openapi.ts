@@ -758,7 +758,7 @@ export const openApiDocument = {
         tags: ["AIS"],
         summary: "Fishing Activity tracks for any window",
         description:
-          "Fishing runs in FishFacts' own track-file shape (`fishing_roll*d_tracks_*.geojson`): a FeatureCollection of LineStrings, one per run, with `vessel_id`, `vessel_name`, `flag_iso`, `vessel_type_id` and `coord_times` (ISO seconds, one per vertex). A run is the heatmap's: consecutive in-band fixes with no step over 30 min (and at least `minRunMinutes` credited, when given), computed over the vessel's whole in-window track. Runs with at least one fix in `bbox` are returned whole (not clipped). Thinned to `zoom`: one vertex per tolerance cell, then Douglas–Peucker, tolerance max(0.0003418°, 180 / (256 · 2^zoom)); a run's first and last vertex are always kept. Same window, bbox and filter limits as /api/ais/activity; past windows immutable and cached. Gzipped when accepted.",
+          "Fishing runs in FishFacts' own track-file shape (`fishing_roll*d_tracks_*.geojson`): a FeatureCollection of LineStrings, one per run, with `vessel_id`, `vessel_name`, `flag_iso`, `vessel_type_id` and `coord_times` (ISO seconds, one per vertex). A run is the heatmap's: consecutive in-band fixes with no step over 30 min (and at least `minRunMinutes` credited, when given), computed over the vessel's whole in-window track. Runs with at least one fix in `bbox` are returned whole (not clipped). Thinned to `zoom`: one vertex per tolerance cell, then Douglas–Peucker, tolerance max(0.0003418°, 180 / (256 · 2^zoom)); a run's first and last vertex are always kept. Same window and filter limits as /api/ais/activity, but over 31 days the bbox must be at most 800 deg²; past windows immutable and cached. Gzipped when accepted.",
         security: [{ FishfactsAuthToken: [] }],
         parameters: [
           {
@@ -781,7 +781,7 @@ export const openApiDocument = {
             required: true,
             schema: { type: "string" },
             description:
-              "minLon,minLat,maxLon,maxLat. Required. Over 31 days, at most 2 500 deg².",
+              "minLon,minLat,maxLon,maxLat. Required. Over 31 days, at most 800 deg² (about a country at zoom 6).",
             example: "-14,60,-2,64",
           },
           {
@@ -826,7 +826,7 @@ export const openApiDocument = {
           },
           "422": {
             description:
-              "`window_too_long`, `global_window_too_long` (as /api/ais/activity), or `too_many_points` (over 1 500 000 vertices after thinning: zoom in)",
+              "`window_too_long` (> 92 days), `global_window_too_long` (> 31 days and a bbox over 800 deg²: zoom in), or `too_many_points` (over 1 500 000 vertices after thinning: zoom in)",
           },
           "503": {
             description: "`upstream_unavailable`, as /api/ais/activity",
