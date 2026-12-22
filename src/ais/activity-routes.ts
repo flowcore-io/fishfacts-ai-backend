@@ -27,6 +27,7 @@ import {
 import {
   type ActivityTracksQuery,
   TooManyTrackPointsError,
+  TracksShapingTimeoutError,
   activityTracksCacheKey,
   buildActivityTrackCollection,
   parseActivityTracksQuery,
@@ -50,6 +51,8 @@ export type ActivityRouterDeps = {
   cache: ActivityResponseCache;
   now?: () => number;
   maxConcurrentBuilds?: number;
+  /** Shaping budget for one tracks answer (activity-tracks.ts); tests lower it. */
+  tracksShapingBudgetMs?: number;
 };
 
 /** A failure the contract has a code for, thrown out of a cache build. */
@@ -295,7 +298,7 @@ async function buildTracks(
   q: ActivityTracksQuery,
   now: () => number,
 ): Promise<BuiltBodies> {
-  let collection: ReturnType<typeof buildActivityTrackCollection>;
+  let collection: Awaited<ReturnType<typeof buildActivityTrackCollection>>;
   try {
     // ClickHouse's result limits refuse an answer too big to draw before Bun
     // holds it; the vertex count after thinning catches the rest.
@@ -308,17 +311,28 @@ async function buildTracks(
       tolerance: q.tolerance,
       minRunSeconds: q.minRunMinutes * 60,
     });
-    collection = buildActivityTrackCollection(rows, {
-      from: q.from,
-      to: q.to,
-      bbox: q.bbox,
-      zoom: q.zoom,
-      tolerance: q.tolerance,
-      minRunMinutes: q.minRunMinutes,
-      generatedAt: new Date(now()).toISOString(),
-      cached: false,
-    });
+    collection = await buildActivityTrackCollection(
+      rows,
+      {
+        from: q.from,
+        to: q.to,
+        bbox: q.bbox,
+        zoom: q.zoom,
+        tolerance: q.tolerance,
+        minRunMinutes: q.minRunMinutes,
+        generatedAt: new Date(now()).toISOString(),
+        cached: false,
+      },
+      { budgetMs: deps.tracksShapingBudgetMs },
+    );
   } catch (error) {
+    if (error instanceof TracksShapingTimeoutError) {
+      throw new ActivityFailure({
+        status: 504,
+        code: "upstream_timeout",
+        error: "History is taking too long. Try a shorter period.",
+      });
+    }
     if (!(error instanceof TooManyTrackPointsError)) throw error;
     throw new ActivityFailure({
       status: 422,

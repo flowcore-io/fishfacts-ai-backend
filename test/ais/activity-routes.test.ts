@@ -108,6 +108,7 @@ function makeApp(
   source: ActivityDataSource,
   store: ActivityCacheStore | null = null,
   now = () => NOW,
+  tracksShapingBudgetMs?: number,
 ) {
   const cache = new ActivityResponseCache({
     store,
@@ -115,7 +116,7 @@ function makeApp(
     mutableTtlMs: 300_000,
     now,
   });
-  return createActivityRouter({ source, cache, now });
+  return createActivityRouter({ source, cache, now, tracksShapingBudgetMs });
 }
 
 async function errorOf(res: Response) {
@@ -571,6 +572,18 @@ describe("GET /api/ais/activity/tracks", () => {
       expect(await errorOf(await app.request(TRACKS))).toEqual({
         status: 422,
         body: { error: expect.any(String), code: "too_many_points" },
+      });
+    }
+    expect(calls.tracks).toHaveLength(2);
+  });
+
+  test("shaping past its budget → 504 upstream_timeout, not cached", async () => {
+    const { source, calls } = fakeSource();
+    const app = makeApp(source, null, () => NOW, -1);
+    for (let i = 0; i < 2; i++) {
+      expect(await errorOf(await app.request(TRACKS))).toEqual({
+        status: 504,
+        body: { error: expect.any(String), code: "upstream_timeout" },
       });
     }
     expect(calls.tracks).toHaveLength(2);

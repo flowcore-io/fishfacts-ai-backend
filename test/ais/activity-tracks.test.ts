@@ -5,11 +5,13 @@ import {
   ACTIVITY_TRACKS_VERSION,
   type ActivityTrackRow,
   TooManyTrackPointsError,
+  TracksShapingTimeoutError,
   activityTracksCacheKey,
   activityTracksTolerance,
   buildActivityTrackCollection,
   parseActivityTracksQuery,
   simplifyIndices,
+  simplifyRunIndices,
 } from "../../src/ais/activity-tracks";
 
 const NOW = Date.parse("2026-12-22T12:00:00Z");
@@ -146,8 +148,8 @@ describe("buildActivityTrackCollection", () => {
     cached: false,
   };
 
-  test("FishFacts' properties, sorted by vessel then start, single-vertex runs dropped", () => {
-    const body = buildActivityTrackCollection(
+  test("FishFacts' properties, sorted by vessel then start, single-vertex runs dropped", async () => {
+    const body = await buildActivityTrackCollection(
       [
         [
           "9",
@@ -188,7 +190,7 @@ describe("buildActivityTrackCollection", () => {
     expect(JSON.stringify(body).endsWith('"cached":false}}')).toBe(true);
   });
 
-  test("one vessel's runs are in start order, whatever order they came in", () => {
+  test("one vessel's runs are in start order, whatever order they came in", async () => {
     const run = (start: number): ActivityTrackRow => [
       4,
       "X",
@@ -199,7 +201,7 @@ describe("buildActivityTrackCollection", () => {
         [start + 600, 1.01, 2],
       ],
     ];
-    const body = buildActivityTrackCollection(
+    const body = await buildActivityTrackCollection(
       [run(1709337600), run(1709251200), run(1709294400)],
       meta,
     );
@@ -210,7 +212,7 @@ describe("buildActivityTrackCollection", () => {
     ]);
   });
 
-  test("exactly the vertex cap is drawn; one more throws", () => {
+  test("exactly the vertex cap is drawn; one more throws", async () => {
     const rows: ActivityTrackRow[] = [
       [
         1,
@@ -223,14 +225,17 @@ describe("buildActivityTrackCollection", () => {
         ],
       ],
     ];
-    expect(buildActivityTrackCollection(rows, meta, 2).meta.points).toBe(2);
-    expect(() => buildActivityTrackCollection(rows, meta, 1)).toThrow(
-      TooManyTrackPointsError,
-    );
+    expect(
+      (await buildActivityTrackCollection(rows, meta, { maxPoints: 2 })).meta
+        .points,
+    ).toBe(2);
+    await expect(
+      buildActivityTrackCollection(rows, meta, { maxPoints: 1 }),
+    ).rejects.toThrow(TooManyTrackPointsError);
   });
 
-  test("past the vertex cap it throws", () => {
-    expect(() =>
+  test("past the vertex cap it throws", async () => {
+    await expect(
       buildActivityTrackCollection(
         [
           [
@@ -245,8 +250,85 @@ describe("buildActivityTrackCollection", () => {
           ],
         ],
         meta,
-        1,
+        { maxPoints: 1 },
       ),
-    ).toThrow(TooManyTrackPointsError);
+    ).rejects.toThrow(TooManyTrackPointsError);
+  });
+
+  /** The cold review's zig-zag: nothing Douglas–Peucker can drop. */
+  const zigzag = (n: number): ActivityTrackRow => [
+    1,
+    null,
+    "NO",
+    3,
+    Array.from(
+      { length: n },
+      (_, i) =>
+        [1751414400 + i * 60, 0.0004 * i, i % 2 ? 62.004 : 62] as [
+          number,
+          number,
+          number,
+        ],
+    ),
+  ];
+
+  test("a 120 000-vertex zig-zag run is shaped in linear time, and the event loop keeps running", async () => {
+    let fired = false;
+    const timer = setTimeout(() => {
+      fired = true;
+    }, 10);
+    const started = performance.now();
+    let firedDuring = false;
+    const body = await buildActivityTrackCollection(
+      [zigzag(120_000)],
+      { ...meta, tolerance: ACTIVITY_TRACKS_MIN_TOLERANCE_DEG },
+      {
+        // Read as shaping goes, so it sees the timer only if it fired before the end.
+        clock: () => {
+          firedDuring ||= fired;
+          return performance.now();
+        },
+      },
+    );
+    const elapsed = performance.now() - started;
+    clearTimeout(timer);
+    expect(body.meta.points).toBe(120_000);
+    // Unchunked this took 39 s; chunked it is well under a second.
+    expect(elapsed).toBeLessThan(2_000);
+    expect(firedDuring).toBe(true);
+  });
+
+  test("shaping past its budget throws, and stops", async () => {
+    let t = 0;
+    await expect(
+      buildActivityTrackCollection([zigzag(60_000)], meta, {
+        budgetMs: 10_000,
+        clock: () => {
+          t += 1_000;
+          return t;
+        },
+      }),
+    ).rejects.toThrow(TracksShapingTimeoutError);
+    // The deadline is checked as it goes: well before the 240 chunks.
+    expect(t).toBeLessThan(20_000);
+  });
+
+  test("a run in chunks keeps every chunk end and thins the rest as one", async () => {
+    // A straight line: one pass keeps the ends, chunks keep their ends too.
+    const line = Array.from(
+      { length: 1_000 },
+      (_, i) => [i * 0.001, 0] as const,
+    );
+    expect(await simplifyRunIndices(line, 0.01, undefined, 256)).toEqual([
+      0, 255, 510, 765, 999,
+    ]);
+    expect(await simplifyRunIndices(line, 0.01, undefined, 2_000)).toEqual([
+      0, 999,
+    ]);
+    // A bend survives wherever it falls.
+    const bent = line.map(([x], i) => [x, i === 300 ? 1 : 0] as const);
+    expect(await simplifyRunIndices(bent, 0.01, undefined, 256)).toEqual([
+      0, 255, 299, 300, 301, 510, 765, 999,
+    ]);
   });
 });

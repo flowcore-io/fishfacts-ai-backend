@@ -262,19 +262,97 @@ export function simplifyIndices(
   return out;
 }
 
+/**
+ * Douglas–Peucker is quadratic in the worst case (a zig-zag it can only peel
+ * one vertex at a time: 120 000 vertices took 39 s). A run longer than this
+ * is simplified in chunks of this many vertices, each chunk's ends kept, so
+ * the work is at most about `n × CHUNK / 2` steps: linear in the vertices.
+ * Real runs thin almost the same: a chunk end is a fix the line passes
+ * through anyway.
+ */
+export const ACTIVITY_TRACKS_SIMPLIFY_CHUNK = 256;
+
+/** Shaping hands the event loop back after about this many vertices. */
+export const ACTIVITY_TRACKS_YIELD_EVERY_VERTICES = 20_000;
+
+/**
+ * Most time shaping one answer may take (after ClickHouse's own 30 s); over
+ * it is `504 upstream_timeout`, never cached.
+ */
+export const ACTIVITY_TRACKS_SHAPING_BUDGET_MS = 10_000;
+
+/** Shaping ran past its budget; the route answers `504 upstream_timeout`. */
+export class TracksShapingTimeoutError extends Error {
+  constructor(readonly budgetMs: number) {
+    super(`shaping the tracks answer took over ${budgetMs} ms`);
+  }
+}
+
+/**
+ * `simplifyIndices` over a run of any length, in chunks of `chunk` vertices
+ * that share their end vertex (always kept). `tick(n)` is awaited after each
+ * chunk with the vertices it covered, so the caller can yield and keep time.
+ */
+export async function simplifyRunIndices(
+  coords: ReadonlyArray<readonly [number, number]>,
+  tolerance: number,
+  tick: (vertices: number) => Promise<void> = async () => {},
+  chunk = ACTIVITY_TRACKS_SIMPLIFY_CHUNK,
+): Promise<number[]> {
+  const n = coords.length;
+  if (n <= chunk) {
+    const kept = simplifyIndices(coords, tolerance);
+    await tick(n);
+    return kept;
+  }
+  const out: number[] = [];
+  for (let start = 0; start < n - 1; start += chunk - 1) {
+    const end = Math.min(start + chunk - 1, n - 1);
+    for (const i of simplifyIndices(coords.slice(start, end + 1), tolerance)) {
+      // A chunk's first vertex is the previous chunk's last: already in.
+      if (start + i > (out[out.length - 1] ?? -1)) out.push(start + i);
+    }
+    await tick(end - start + 1);
+  }
+  return out;
+}
+
+const yieldToEventLoop = () =>
+  new Promise<void>((resolve) => setImmediate(resolve));
+
 const isoSecond = (unixSeconds: number) =>
   `${new Date(unixSeconds * 1000).toISOString().slice(0, 19)}Z`;
 
 /**
  * ClickHouse rows → FishFacts' track-file shape, thinned at `meta.tolerance`.
  * Features are ordered by vessel, then start, so one question always reads as
- * one body. Throws `TooManyTrackPointsError` past `ACTIVITY_TRACKS_MAX_POINTS`.
+ * one body. Throws `TooManyTrackPointsError` past `ACTIVITY_TRACKS_MAX_POINTS`
+ * and `TracksShapingTimeoutError` past `budgetMs`. Yields to the event loop
+ * every `ACTIVITY_TRACKS_YIELD_EVERY_VERTICES`, so other requests are served
+ * while a big answer is shaped.
  */
-export function buildActivityTrackCollection(
+export async function buildActivityTrackCollection(
   rows: ActivityTrackRow[],
   meta: Omit<ActivityTracksMeta, "points">,
-  maxPoints = ACTIVITY_TRACKS_MAX_POINTS,
-): ActivityTrackCollection {
+  opts: {
+    maxPoints?: number;
+    budgetMs?: number;
+    clock?: () => number;
+  } = {},
+): Promise<ActivityTrackCollection> {
+  const maxPoints = opts.maxPoints ?? ACTIVITY_TRACKS_MAX_POINTS;
+  const budgetMs = opts.budgetMs ?? ACTIVITY_TRACKS_SHAPING_BUDGET_MS;
+  const clock = opts.clock ?? (() => performance.now());
+  const deadline = clock() + budgetMs;
+  let sinceYield = 0;
+  const tick = async (vertices: number) => {
+    sinceYield += vertices;
+    if (sinceYield >= ACTIVITY_TRACKS_YIELD_EVERY_VERTICES) {
+      sinceYield = 0;
+      await yieldToEventLoop();
+    }
+    if (clock() > deadline) throw new TracksShapingTimeoutError(budgetMs);
+  };
   const features: ActivityTrackFeature[] = [];
   let points = 0;
   for (const [vesselId, name, flag, typeId, vertices] of rows) {
@@ -282,7 +360,7 @@ export function buildActivityTrackCollection(
     const coords = vertices.map(
       ([, lon, lat]) => [Number(lon), Number(lat)] as [number, number],
     );
-    const kept = simplifyIndices(coords, meta.tolerance);
+    const kept = await simplifyRunIndices(coords, meta.tolerance, tick);
     points += kept.length;
     if (points > maxPoints) throw new TooManyTrackPointsError(points);
     features.push({
