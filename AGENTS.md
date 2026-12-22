@@ -180,7 +180,11 @@ hover's vessel list. Code: `src/ais/activity*.ts`, `src/ais/vessel-registry.ts`.
   92 days), plus `422 too_many_points` over 1.5 M vertices (ClickHouse
   refuses over 750 k runs / 90 MB before Bun holds them) and a 3 GB
   ClickHouse memory cap (→ 504). The answer is read as one JSONCompact
-  document: one cut short or ending in an error is a 504, never cached.
+  document: one cut short, ending in an error or losing its connection
+  mid-body is a 504, never cached. Douglas–Peucker runs in 256-vertex
+  chunks, yielding to the event loop, within a 10 s shaping budget (→ 504).
+  Tracks time is elapsed milliseconds and duplicates are the latest ingested
+  (the heatmap still counts second boundaries and takes `any`).
   Bump `ACTIVITY_TRACKS_VERSION` (activity-tracks.ts) when only the tracks'
   shaping changes.
 - **Executed SQL tests.** `test/ais/activity-source.clickhouse.test.ts` runs
