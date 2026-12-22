@@ -88,18 +88,20 @@ export function parseActivityTracksQuery(
       error: `zoom is required: a whole number from 0 to ${ACTIVITY_TRACKS_MAX_ZOOM}`,
     };
   }
+  const tooWide: ActivityError = {
+    status: 422,
+    code: "global_window_too_long",
+    error: `Tracks over ${ACTIVITY_MAX_GLOBAL_WINDOW_DAYS} days need a bbox of at most ${ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2} deg²`,
+  };
   const q = parseActivityQuery(params, nowMs);
-  if ("code" in q) return q;
+  // The heatmap's own gate (2 500 deg²) may refuse first; the limit to name is ours.
+  if ("code" in q) return q.code === "global_window_too_long" ? tooWide : q;
   const bbox = q.bbox as ActivityBbox;
   if (
     q.toMs - q.fromMs > ACTIVITY_MAX_GLOBAL_WINDOW_DAYS * 86_400_000 &&
     bboxAreaDeg2(bbox) > ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2
   ) {
-    return {
-      status: 422,
-      code: "global_window_too_long",
-      error: `Tracks over ${ACTIVITY_MAX_GLOBAL_WINDOW_DAYS} days need a bbox of at most ${ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2} deg²`,
-    };
+    return tooWide;
   }
   return {
     ...q,

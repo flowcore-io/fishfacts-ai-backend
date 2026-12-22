@@ -37,6 +37,19 @@ describe("parseActivityTracksQuery", () => {
     });
   });
 
+  test("over 31 days the error names the 800 deg² limit, even above the heatmap's 2 500", () => {
+    for (const bbox of ["-30,55,35,80", "-180,-85,180,85"]) {
+      const q = parseActivityTracksQuery(
+        params(
+          `from=2024-03-01T00:00:00Z&to=2024-05-01T00:00:00Z&bbox=${bbox}&zoom=3`,
+        ),
+        NOW,
+      );
+      expect(q).toMatchObject({ status: 422, code: "global_window_too_long" });
+      expect("error" in q && q.error).toContain("800 deg²");
+    }
+  });
+
   test("the cache key names the zoom and canonical filters", () => {
     const a = parseActivityTracksQuery(
       params(`${BASE}&flags=no,fo&types=3,2`),
