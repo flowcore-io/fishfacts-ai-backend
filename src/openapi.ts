@@ -753,6 +753,91 @@ export const openApiDocument = {
         },
       },
     },
+    "/api/ais/activity/tracks": {
+      get: {
+        tags: ["AIS"],
+        summary: "Fishing Activity tracks for any window",
+        description:
+          "Fishing runs in FishFacts' own track-file shape (`fishing_roll*d_tracks_*.geojson`): a FeatureCollection of LineStrings, one per run, with `vessel_id`, `vessel_name`, `flag_iso`, `vessel_type_id` and `coord_times` (ISO seconds, one per vertex). A run is the heatmap's: consecutive in-band fixes with no step over 30 min (and at least `minRunMinutes` credited, when given), computed over the vessel's whole in-window track. Without `minRunMinutes`, off-band fixes are dropped before runs are formed, as in /api/ais/activity, so an off-band fix between two in-band ones does not end a run; with it, an off-band fix ends the run. One rule more than the heatmap: a step faster than 30 kn between consecutive fixes is a bad position and ends the run too, judged on the original fixes, so every zoom sees the same runs; each piece must then qualify for `minRunMinutes` and touch `bbox` on its own. Steps, the gap rule and the minimum use elapsed time at the stored millisecond precision; two fixes at one instant resolve to the latest ingested. Runs with at least one fix in `bbox` are returned whole (not clipped). Thinned to `zoom`: consecutive fixes in one tolerance cell fold to the first of them (a later return to the cell keeps its own vertex), then Douglas–Peucker, tolerance max(0.0003418°, 180 / (256 · 2^zoom)); a run's first and last vertex are always kept. Coordinates are given in [-180, 180]: a run that crosses the date line is returned whole, and the client unwraps it. Same window and filter limits as /api/ais/activity, but over 31 days the bbox must be at most 800 deg²; past windows immutable and cached. Gzipped when accepted.",
+        security: [{ FishfactsAuthToken: [] }],
+        parameters: [
+          {
+            name: "from",
+            in: "query",
+            required: true,
+            schema: { type: "string", format: "date-time" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "to",
+            in: "query",
+            required: true,
+            schema: { type: "string", format: "date-time" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "bbox",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+            description:
+              "minLon,minLat,maxLon,maxLat. Required. Over 31 days, at most 800 deg² (about a country at zoom 6).",
+            example: "-14,60,-2,64",
+          },
+          {
+            name: "zoom",
+            in: "query",
+            required: true,
+            schema: { type: "integer", minimum: 0, maximum: 22 },
+            description:
+              "The map zoom the answer is drawn at; sets the thinning",
+            example: 7,
+          },
+          {
+            name: "flags",
+            in: "query",
+            schema: { type: "string" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "types",
+            in: "query",
+            schema: { type: "string" },
+            description: "As /api/ais/activity",
+          },
+          {
+            name: "minRunMinutes",
+            in: "query",
+            schema: { type: "integer", minimum: 0, default: 0 },
+            description: "As /api/ais/activity; a shorter run is not returned",
+          },
+        ],
+        responses: {
+          "200": {
+            description:
+              "GeoJSON FeatureCollection of LineStrings, plus `meta { from, to, bbox, zoom, tolerance, minRunMinutes, points, generatedAt, cached }`",
+          },
+          "400": {
+            description:
+              "`bad_request`: missing bbox or zoom, or as /api/ais/activity",
+          },
+          "401": {
+            description: "As /api/ais/activity",
+          },
+          "422": {
+            description:
+              "`window_too_long` (> 92 days), `global_window_too_long` (> 31 days and a bbox over 800 deg²: zoom in), or `too_many_points` (over 1 500 000 vertices after thinning, or over ClickHouse's result limit of 750 000 runs / 90 MB before it: zoom in)",
+          },
+          "503": {
+            description: "`upstream_unavailable`, as /api/ais/activity",
+          },
+          "504": {
+            description:
+              "`upstream_timeout`: over the 30 s budget or the query's 3 GB memory cap, an answer that arrived cut short, or shaping it took over 10 s (never cached)",
+          },
+        },
+      },
+    },
     "/api/ais/activity/vessels": {
       get: {
         tags: ["AIS"],

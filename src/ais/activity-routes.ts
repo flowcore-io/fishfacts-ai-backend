@@ -20,7 +20,18 @@ import {
   vesselsCacheKey,
 } from "./activity";
 import type { ActivityResponseCache, BuiltBodies } from "./activity-cache";
-import type { ActivityDataSource } from "./activity-source";
+import {
+  type ActivityDataSource,
+  IncompleteUpstreamAnswerError,
+} from "./activity-source";
+import {
+  type ActivityTracksQuery,
+  TooManyTrackPointsError,
+  TracksShapingTimeoutError,
+  activityTracksCacheKey,
+  buildActivityTrackCollection,
+  parseActivityTracksQuery,
+} from "./activity-tracks";
 
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
@@ -40,6 +51,8 @@ export type ActivityRouterDeps = {
   cache: ActivityResponseCache;
   now?: () => number;
   maxConcurrentBuilds?: number;
+  /** Shaping budget for one tracks answer (activity-tracks.ts); tests lower it. */
+  tracksShapingBudgetMs?: number;
 };
 
 /** A failure the contract has a code for, thrown out of a cache build. */
@@ -57,9 +70,16 @@ class ActivityFailure extends Error {
 export function classifyUpstreamError(error: unknown): ActivityError | null {
   const e = (error ?? {}) as { code?: unknown; type?: unknown };
   const message = error instanceof Error ? error.message : String(error);
+  // 241: over the query's memory cap, which only a long window over a wide
+  // view reaches. Read as "too long", which is what the user can change.
+  // A 200 body that was cut short is most likely the same, and must never
+  // be shaped and cached as the whole answer.
   if (
+    error instanceof IncompleteUpstreamAnswerError ||
     e.code === "159" ||
+    e.code === "241" ||
     e.type === "TIMEOUT_EXCEEDED" ||
+    e.type === "MEMORY_LIMIT_EXCEEDED" ||
     /timeout/i.test(message)
   ) {
     return {
@@ -91,14 +111,21 @@ export function classifyUpstreamError(error: unknown): ActivityError | null {
   return null;
 }
 
-function acceptsGzip(header: string | undefined): boolean {
+/**
+ * Does `Accept-Encoding` allow gzip? An explicit `gzip` entry decides,
+ * `gzip;q=0` included; only without one does `*` speak for it (RFC 9110
+ * §12.5.3).
+ */
+export function acceptsGzip(header: string | undefined): boolean {
   if (!header) return false;
-  return header.split(",").some((part) => {
+  const quality = new Map<string, number>();
+  for (const part of header.split(",")) {
     const [coding, ...params] = part.trim().toLowerCase().split(";");
-    if (coding !== "gzip" && coding !== "*") return false;
     const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
-    return !q || Number(q.slice(2)) > 0;
-  });
+    quality.set(coding?.trim() ?? "", q ? Number(q.slice(2)) : 1);
+  }
+  const q = quality.get("gzip") ?? quality.get("*");
+  return q !== undefined && q > 0;
 }
 
 /** A tiny FIFO semaphore. */
@@ -207,6 +234,18 @@ export function createActivityRouter(deps: ActivityRouterDeps): Hono {
     });
   });
 
+  app.get("/tracks", async (c) => {
+    const nowMs = now();
+    const q = parseActivityTracksQuery(new URL(c.req.url).searchParams, nowMs);
+    if ("code" in q) return badParams(c, q);
+    return respond(c, {
+      key: activityTracksCacheKey(q),
+      immutable: isImmutableWindow(q.toMs, nowMs),
+      contentType: "application/geo+json",
+      build: () => buildTracks(deps, q, now),
+    });
+  });
+
   app.get("/vessels", async (c) => {
     const nowMs = now();
     const q = parseActivityVesselsQuery(new URL(c.req.url).searchParams, nowMs);
@@ -251,11 +290,68 @@ async function buildHeatmap(
       cached: false,
     }),
   );
+  return gzipWithCachedTail(fresh);
+}
+
+async function buildTracks(
+  deps: ActivityRouterDeps,
+  q: ActivityTracksQuery,
+  now: () => number,
+): Promise<BuiltBodies> {
+  let collection: Awaited<ReturnType<typeof buildActivityTrackCollection>>;
+  try {
+    // ClickHouse's result limits refuse an answer too big to draw before Bun
+    // holds it; the vertex count after thinning catches the rest.
+    const rows = await deps.source.getActivityTracks({
+      from: q.from,
+      to: q.to,
+      bbox: q.bbox,
+      flags: q.flags,
+      types: q.types,
+      tolerance: q.tolerance,
+      minRunSeconds: q.minRunMinutes * 60,
+    });
+    collection = await buildActivityTrackCollection(
+      rows,
+      {
+        from: q.from,
+        to: q.to,
+        bbox: q.bbox,
+        zoom: q.zoom,
+        tolerance: q.tolerance,
+        minRunMinutes: q.minRunMinutes,
+        generatedAt: new Date(now()).toISOString(),
+        cached: false,
+      },
+      { budgetMs: deps.tracksShapingBudgetMs },
+    );
+  } catch (error) {
+    if (error instanceof TracksShapingTimeoutError) {
+      throw new ActivityFailure({
+        status: 504,
+        code: "upstream_timeout",
+        error: "History is taking too long. Try a shorter period.",
+      });
+    }
+    if (!(error instanceof TooManyTrackPointsError)) throw error;
+    throw new ActivityFailure({
+      status: 422,
+      code: "too_many_points",
+      error: "Too many tracks to draw. Zoom in, or pick a shorter period.",
+    });
+  }
+  return gzipWithCachedTail(JSON.stringify(collection));
+}
+
+/**
+ * The body as built, and the copy later readers get, which says it came from
+ * the cache. Swapping the tail costs one string copy; re-serialising 30 MB of
+ * features would cost more.
+ */
+async function gzipWithCachedTail(fresh: string): Promise<BuiltBodies> {
   if (!fresh.endsWith(FRESH_SUFFIX)) {
     throw new Error("activity body does not end with meta.cached");
   }
-  // The copy later readers get says it came from the cache. Swapping the tail
-  // costs one string copy; re-serialising 30 MB of features would cost more.
   const stored = `${fresh.slice(0, -FRESH_SUFFIX.length)}${STORED_SUFFIX}`;
   const [freshGz, storedGz] = await Promise.all([
     gzipAsync(fresh),

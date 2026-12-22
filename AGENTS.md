@@ -168,6 +168,25 @@ hover's vessel list. Code: `src/ais/activity*.ts`, `src/ais/vessel-registry.ts`.
   ≤ 2 500 deg² → 422 `global_window_too_long`; ClickHouse budget 30 s → 504.
   Hover `windows` must not overlap → 400. Auth is the `X-Auth-Token` header
   only.
+- **Tracks (`/api/ais/activity/tracks`).** The same runs as the heatmap, in
+  FishFacts' track-file shape, for the windows their files don't cover, plus
+  one rule: a step over 30 kn ends a run, judged on the original fixes before
+  any thinning, so every zoom draws the same runs. `bbox` and `zoom` are
+  required: runs touching the bbox come back whole (never clipped, so a
+  card's hours are true), thinned to about half a pixel at the zoom
+  (consecutive fixes in one grid cell fold in SQL, then Douglas–Peucker; ends
+  always kept). The heatmap's window gates, but over 31 days the bbox must be
+  ≤ 800 deg² (about a country at zoom 6; the North Atlantic took 27–31 s for
+  92 days), plus `422 too_many_points` over 1.5 M vertices (ClickHouse
+  refuses over 750 k runs / 90 MB before Bun holds them) and a 3 GB
+  ClickHouse memory cap (→ 504). The answer is read as one JSONCompact
+  document: one cut short, ending in an error or losing its connection
+  mid-body is a 504, never cached. Douglas–Peucker runs in 256-vertex
+  chunks, yielding to the event loop, within a 10 s shaping budget (→ 504).
+  Tracks time is elapsed milliseconds and duplicates are the latest ingested
+  (the heatmap still counts second boundaries and takes `any`).
+  Bump `ACTIVITY_TRACKS_VERSION` (activity-tracks.ts) when only the tracks'
+  shaping changes.
 - **Executed SQL tests.** `test/ais/activity-source.clickhouse.test.ts` runs
   both queries on a real ClickHouse when `TEST_CLICKHOUSE_URL` is set (CI has
   a ClickHouse service); without it the file is skipped.
