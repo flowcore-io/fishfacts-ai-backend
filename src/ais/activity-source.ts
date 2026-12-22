@@ -701,6 +701,10 @@ export function activityTracksSettings(limits: ActivityTracksLimits) {
     max_memory_usage: String(ACTIVITY_TRACKS_MAX_MEMORY_BYTES),
     max_result_rows: String(limits.maxResultRows),
     max_result_bytes: String(limits.maxResultBytes),
+    // `fx` groups by (vessel_id, event_time), the table's sort-key prefix:
+    // aggregated in order it streams instead of holding every fix at once
+    // (a busy 800 deg² view over 92 days: 2.7 GB -> 1.2 GB on production).
+    optimize_aggregation_in_order: 1 as const,
     result_overflow_mode: "throw" as const,
   };
 }

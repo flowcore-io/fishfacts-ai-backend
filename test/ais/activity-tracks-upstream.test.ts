@@ -128,7 +128,7 @@ describe("tracks over a real ClickHouse client, bodies ClickHouse did not finish
     expect((await get(app)).cache).toBe("memory");
   });
 
-  test("the query carries its budget, memory cap and result limits", async () => {
+  test("the query carries its budget, memory cap, result limits and in-order aggregation", async () => {
     reply = "whole";
     await get(makeApp());
     const settings = Object.fromEntries(
@@ -137,6 +137,7 @@ describe("tracks over a real ClickHouse client, bodies ClickHouse did not finish
         "max_memory_usage",
         "max_result_rows",
         "max_result_bytes",
+        "optimize_aggregation_in_order",
         "result_overflow_mode",
       ].map((k) => [k, lastUrl?.searchParams.get(k)]),
     );
@@ -145,6 +146,7 @@ describe("tracks over a real ClickHouse client, bodies ClickHouse did not finish
       max_memory_usage: "3000000000",
       max_result_rows: "750000",
       max_result_bytes: "90000000",
+      optimize_aggregation_in_order: "1",
       result_overflow_mode: "throw",
     });
   });
