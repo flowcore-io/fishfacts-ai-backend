@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
   ACTIVITY_TRACKS_MIN_TOLERANCE_DEG,
+  type ActivityTrackRow,
   TooManyTrackPointsError,
   activityTracksCacheKey,
   activityTracksTolerance,
   buildActivityTrackCollection,
   parseActivityTracksQuery,
   simplifyIndices,
+  splitAtJumps,
 } from "../../src/ais/activity-tracks";
 
 const NOW = Date.parse("2026-12-22T12:00:00Z");
@@ -104,7 +106,7 @@ describe("buildActivityTrackCollection", () => {
           "3",
           [
             [1709251200, 1, 2],
-            [1709251800, 1.5, 2],
+            [1709251800, 1.01, 2],
           ],
         ],
         ["2", "A", "NO", 4, [[1709251200, 1, 2]]],
@@ -115,7 +117,7 @@ describe("buildActivityTrackCollection", () => {
           4,
           [
             [1709337600, 1, 2],
-            [1709338200, 2, 2],
+            [1709338200, 1.01, 2],
           ],
         ],
       ],
@@ -147,7 +149,7 @@ describe("buildActivityTrackCollection", () => {
             3,
             [
               [0, 0, 0],
-              [1, 1, 1],
+              [600, 0.001, 0.001],
             ],
           ],
         ],
@@ -155,5 +157,74 @@ describe("buildActivityTrackCollection", () => {
         1,
       ),
     ).toThrow(TooManyTrackPointsError);
+  });
+});
+
+describe("splitAtJumps", () => {
+  const T = 1709251200;
+  test("a lone fix on the far side of the world is cut out; real steps stay", () => {
+    const run: ActivityTrackRow[4] = [
+      [T, -6.75, 62.01],
+      [T + 600, -6.73, 62.02], // ~0.9 nm in 10 min: 5.6 kn
+      [T + 1200, 179.9, 61.9], // across the world
+      [T + 1800, -6.71, 62.03],
+      [T + 2400, -6.69, 62.04],
+    ];
+    expect(splitAtJumps(run).map((piece) => piece.length)).toEqual([2, 1, 2]);
+  });
+
+  test("two fixes in one second a cable apart are one place; further is two", () => {
+    expect(
+      splitAtJumps([
+        [T, 0, 60],
+        [T, 0, 60.001],
+      ]),
+    ).toHaveLength(1);
+    expect(
+      splitAtJumps([
+        [T, 0, 60],
+        [T, 0, 60.1],
+      ]),
+    ).toHaveLength(2);
+  });
+
+  test("the collection drops the bad fix's piece and keeps both real ones", () => {
+    const body = buildActivityTrackCollection(
+      [
+        [
+          5,
+          "X",
+          "FO",
+          3,
+          [
+            [T, -6.75, 62.01],
+            [T + 600, -6.73, 62.02],
+            [T + 1200, 179.9, 61.9],
+            [T + 1800, -6.71, 62.03],
+            [T + 2400, -6.69, 62.04],
+          ],
+        ],
+      ],
+      {
+        from: "2024-03-01T00:00:00.000Z",
+        to: "2024-04-01T00:00:00.000Z",
+        bbox: [-10, 60, -4, 63],
+        zoom: 7,
+        tolerance: 0.001,
+        minRunMinutes: 0,
+        generatedAt: "2026-12-22T12:00:00.000Z",
+        cached: false,
+      },
+    );
+    expect(body.features.map((f) => f.geometry.coordinates)).toEqual([
+      [
+        [-6.75, 62.01],
+        [-6.73, 62.02],
+      ],
+      [
+        [-6.71, 62.03],
+        [-6.69, 62.04],
+      ],
+    ]);
   });
 });

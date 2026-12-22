@@ -165,6 +165,60 @@ export type ActivityTrackCollection = {
   meta: ActivityTracksMeta;
 };
 
+/**
+ * A step faster than this between two fixes of one run is a bad position,
+ * not fishing: AIS carries the odd fix on the far side of the world, and one
+ * drew a straight line across the whole map (seen on the try-out, 2026-12-22).
+ * The run is split there; a lone bad fix is left with one vertex and dropped.
+ * Fishing bands top out at 7.5 kn, so 30 kn leaves room for any real fix.
+ */
+export const ACTIVITY_TRACKS_MAX_STEP_KNOTS = 30;
+
+const EARTH_RADIUS_NM = 3440.065;
+
+/** Great-circle nautical miles between two `[lon, lat]`. */
+function distanceNm(
+  [lon1, lat1]: readonly [number, number],
+  [lon2, lat2]: readonly [number, number],
+): number {
+  const rad = Math.PI / 180;
+  const h =
+    Math.sin(((lat2 - lat1) * rad) / 2) ** 2 +
+    Math.cos(lat1 * rad) *
+      Math.cos(lat2 * rad) *
+      Math.sin(((lon2 - lon1) * rad) / 2) ** 2;
+  return 2 * EARTH_RADIUS_NM * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/**
+ * A run's vertices cut at every impossible step (see
+ * `ACTIVITY_TRACKS_MAX_STEP_KNOTS`). Pieces keep their order; a piece may
+ * hold one vertex, which the caller drops.
+ */
+export function splitAtJumps<
+  T extends readonly [number | string, number, number],
+>(vertices: readonly T[]): T[][] {
+  const pieces: T[][] = [];
+  let piece: T[] = [];
+  vertices.forEach((vertex, i) => {
+    const previous = vertices[i - 1];
+    if (previous) {
+      const hours = (Number(vertex[0]) - Number(previous[0])) / 3600;
+      const nm = distanceNm([previous[1], previous[2]], [vertex[1], vertex[2]]);
+      // Same second: anything over a cable apart is two places at once.
+      const isJump =
+        hours > 0 ? nm / hours > ACTIVITY_TRACKS_MAX_STEP_KNOTS : nm > 0.1;
+      if (isJump) {
+        pieces.push(piece);
+        piece = [];
+      }
+    }
+    piece.push(vertex);
+  });
+  pieces.push(piece);
+  return pieces;
+}
+
 /** Too many vertices to draw; the route answers `422 too_many_points`. */
 export class TooManyTrackPointsError extends Error {
   constructor(readonly points: number) {
@@ -239,30 +293,32 @@ export function buildActivityTrackCollection(
 ): ActivityTrackCollection {
   const features: ActivityTrackFeature[] = [];
   let points = 0;
-  for (const [vesselId, name, flag, typeId, vertices] of rows) {
-    if (vertices.length < 2) continue;
-    const coords = vertices.map(
-      ([, lon, lat]) => [Number(lon), Number(lat)] as [number, number],
-    );
-    const kept = simplifyIndices(coords, meta.tolerance);
-    points += kept.length;
-    if (points > maxPoints) throw new TooManyTrackPointsError(points);
-    features.push({
-      type: "Feature",
-      geometry: {
-        type: "LineString",
-        coordinates: kept.map((i) => coords[i] as [number, number]),
-      },
-      properties: {
-        vessel_id: Number(vesselId),
-        vessel_name: name?.trim() ? name.trim() : null,
-        flag_iso: flag.trim(),
-        vessel_type_id: Number(typeId),
-        coord_times: kept.map((i) =>
-          isoSecond(Number((vertices[i] as ActivityTrackRow[4][number])[0])),
-        ),
-      },
-    });
+  for (const [vesselId, name, flag, typeId, run] of rows) {
+    for (const vertices of splitAtJumps(run)) {
+      if (vertices.length < 2) continue;
+      const coords = vertices.map(
+        ([, lon, lat]) => [Number(lon), Number(lat)] as [number, number],
+      );
+      const kept = simplifyIndices(coords, meta.tolerance);
+      points += kept.length;
+      if (points > maxPoints) throw new TooManyTrackPointsError(points);
+      features.push({
+        type: "Feature",
+        geometry: {
+          type: "LineString",
+          coordinates: kept.map((i) => coords[i] as [number, number]),
+        },
+        properties: {
+          vessel_id: Number(vesselId),
+          vessel_name: name?.trim() ? name.trim() : null,
+          flag_iso: flag.trim(),
+          vessel_type_id: Number(typeId),
+          coord_times: kept.map((i) =>
+            isoSecond(Number((vertices[i] as ActivityTrackRow[4][number])[0])),
+          ),
+        },
+      });
+    }
   }
   features.sort(
     (a, b) =>
