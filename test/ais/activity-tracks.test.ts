@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { ACTIVITY_RULES_VERSION } from "../../src/ais/activity";
 import {
   ACTIVITY_TRACKS_MIN_TOLERANCE_DEG,
+  ACTIVITY_TRACKS_VERSION,
   type ActivityTrackRow,
   TooManyTrackPointsError,
   activityTracksCacheKey,
@@ -8,7 +10,6 @@ import {
   buildActivityTrackCollection,
   parseActivityTracksQuery,
   simplifyIndices,
-  splitAtJumps,
 } from "../../src/ais/activity-tracks";
 
 const NOW = Date.parse("2026-12-22T12:00:00Z");
@@ -66,6 +67,42 @@ describe("parseActivityTracksQuery", () => {
     if ("code" in a || "code" in b || "code" in c) throw new Error("parse");
     expect(activityTracksCacheKey(a)).toBe(activityTracksCacheKey(b));
     expect(activityTracksCacheKey(c)).not.toBe(activityTracksCacheKey(b));
+  });
+
+  test("the cache key is in its own, bumped namespace", () => {
+    const q = parseActivityTracksQuery(params(BASE), NOW);
+    if ("code" in q) throw new Error("parse");
+    expect(activityTracksCacheKey(q)).toStartWith(
+      `tracks:v${ACTIVITY_RULES_VERSION}.${ACTIVITY_TRACKS_VERSION}|`,
+    );
+    expect(ACTIVITY_TRACKS_VERSION).toBe(2);
+  });
+
+  test.each([
+    ["a blank bbox part", BASE.replace("bbox=-10,60,-4,63", "bbox=-7,61,,63")],
+    [
+      "a blank last bbox part",
+      BASE.replace("bbox=-10,60,-4,63", "bbox=-7,61,-6,"),
+    ],
+    [
+      "30 February",
+      BASE.replace("2024-03-01T00:00:00Z", "2024-02-30T00:00:00Z"),
+    ],
+    ["31 April", BASE.replace("2024-04-01T00:00:00Z", "2024-04-31T00:00:00Z")],
+    ["month 13", BASE.replace("2024-04-01T00:00:00Z", "2024-13-01T00:00:00Z")],
+  ])("%s is a 400, not repaired", (_, query) => {
+    expect(parseActivityTracksQuery(params(query), NOW)).toMatchObject({
+      status: 400,
+      code: "bad_request",
+    });
+  });
+
+  test("29 February of a leap year is a day", () => {
+    const q = parseActivityTracksQuery(
+      params(BASE.replace("2024-03-01T00:00:00Z", "2024-02-29T00:00:00Z")),
+      NOW,
+    );
+    expect(q).toMatchObject({ from: "2024-02-29T00:00:00.000Z" });
   });
 });
 
@@ -151,6 +188,47 @@ describe("buildActivityTrackCollection", () => {
     expect(JSON.stringify(body).endsWith('"cached":false}}')).toBe(true);
   });
 
+  test("one vessel's runs are in start order, whatever order they came in", () => {
+    const run = (start: number): ActivityTrackRow => [
+      4,
+      "X",
+      "NO",
+      3,
+      [
+        [start, 1, 2],
+        [start + 600, 1.01, 2],
+      ],
+    ];
+    const body = buildActivityTrackCollection(
+      [run(1709337600), run(1709251200), run(1709294400)],
+      meta,
+    );
+    expect(body.features.map((f) => f.properties.coord_times[0])).toEqual([
+      "2024-03-01T00:00:00Z",
+      "2024-03-01T12:00:00Z",
+      "2024-03-02T00:00:00Z",
+    ]);
+  });
+
+  test("exactly the vertex cap is drawn; one more throws", () => {
+    const rows: ActivityTrackRow[] = [
+      [
+        1,
+        null,
+        "NO",
+        3,
+        [
+          [0, 0, 0],
+          [600, 0.001, 0.001],
+        ],
+      ],
+    ];
+    expect(buildActivityTrackCollection(rows, meta, 2).meta.points).toBe(2);
+    expect(() => buildActivityTrackCollection(rows, meta, 1)).toThrow(
+      TooManyTrackPointsError,
+    );
+  });
+
   test("past the vertex cap it throws", () => {
     expect(() =>
       buildActivityTrackCollection(
@@ -170,74 +248,5 @@ describe("buildActivityTrackCollection", () => {
         1,
       ),
     ).toThrow(TooManyTrackPointsError);
-  });
-});
-
-describe("splitAtJumps", () => {
-  const T = 1709251200;
-  test("a lone fix on the far side of the world is cut out; real steps stay", () => {
-    const run: ActivityTrackRow[4] = [
-      [T, -6.75, 62.01],
-      [T + 600, -6.73, 62.02], // ~0.9 nm in 10 min: 5.6 kn
-      [T + 1200, 179.9, 61.9], // across the world
-      [T + 1800, -6.71, 62.03],
-      [T + 2400, -6.69, 62.04],
-    ];
-    expect(splitAtJumps(run).map((piece) => piece.length)).toEqual([2, 1, 2]);
-  });
-
-  test("two fixes in one second a cable apart are one place; further is two", () => {
-    expect(
-      splitAtJumps([
-        [T, 0, 60],
-        [T, 0, 60.001],
-      ]),
-    ).toHaveLength(1);
-    expect(
-      splitAtJumps([
-        [T, 0, 60],
-        [T, 0, 60.1],
-      ]),
-    ).toHaveLength(2);
-  });
-
-  test("the collection drops the bad fix's piece and keeps both real ones", () => {
-    const body = buildActivityTrackCollection(
-      [
-        [
-          5,
-          "X",
-          "FO",
-          3,
-          [
-            [T, -6.75, 62.01],
-            [T + 600, -6.73, 62.02],
-            [T + 1200, 179.9, 61.9],
-            [T + 1800, -6.71, 62.03],
-            [T + 2400, -6.69, 62.04],
-          ],
-        ],
-      ],
-      {
-        from: "2024-03-01T00:00:00.000Z",
-        to: "2024-04-01T00:00:00.000Z",
-        bbox: [-10, 60, -4, 63],
-        zoom: 7,
-        tolerance: 0.001,
-        minRunMinutes: 0,
-        generatedAt: "2026-12-22T12:00:00.000Z",
-        cached: false,
-      },
-    );
-    expect(body.features.map((f) => f.geometry.coordinates)).toEqual([
-      [
-        [-6.75, 62.01],
-        [-6.73, 62.02],
-      ],
-      [
-        [-6.71, 62.03],
-        [-6.69, 62.04],
-      ],
-    ]);
   });
 });

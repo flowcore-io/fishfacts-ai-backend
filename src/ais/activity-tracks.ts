@@ -10,7 +10,8 @@
  *
  * so fishfacts-fe draws them with the layers, filters and track card it has.
  * A run is the heatmap's: consecutive in-band fixes with no step over the gap
- * rule, and, when a minimum is asked for, credited at least that long. The
+ * rule, and, when a minimum is asked for, credited at least that long; an
+ * impossible step (`ACTIVITY_TRACKS_MAX_STEP_KNOTS`) ends one too. The
  * contract lives in the run folder as CONTRACT-custom-tracks.md.
  *
  * Query time follows the window's days and payload follows days × area
@@ -65,8 +66,10 @@ export function activityTracksTolerance(zoom: number): number {
 }
 
 /**
- * `/api/ais/activity`'s parameters and limits (92 days; over 31 days only for
- * a bbox of at most 2 500 deg²), plus a required `bbox` and `zoom`.
+ * `/api/ais/activity`'s parameters and its 92-day limit, plus a required
+ * `bbox` and `zoom`. Over 31 days the bbox must be at most
+ * `ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2` (800 deg²), stricter than the
+ * heatmap's 2 500 deg², and a refusal names the 800.
  */
 export function parseActivityTracksQuery(
   params: URLSearchParams,
@@ -111,10 +114,18 @@ export function parseActivityTracksQuery(
   };
 }
 
+/**
+ * Bumped whenever what a tracks answer contains changes while the heatmap's
+ * does not (thinning, splitting). Past windows are cached as immutable, so
+ * this is what retires them. 2: jumps split runs before thinning, and a
+ * return to a cell keeps its vertex.
+ */
+export const ACTIVITY_TRACKS_VERSION = 2;
+
 /** As `activityCacheKey`, with the zoom; a separate namespace. */
 export function activityTracksCacheKey(q: ActivityTracksQuery): string {
   return [
-    `tracks:v${ACTIVITY_RULES_VERSION}`,
+    `tracks:v${ACTIVITY_RULES_VERSION}.${ACTIVITY_TRACKS_VERSION}`,
     `${q.from}/${q.to}`,
     q.bbox.map(String).join(","),
     `z${q.zoom}`,
@@ -126,8 +137,9 @@ export function activityTracksCacheKey(q: ActivityTracksQuery): string {
 
 /**
  * One run from ClickHouse: vessel id, registry name, flag, type id, and its
- * vertices `[unixSeconds, lon, lat]` in time order, already de-duplicated to
- * one per tolerance cell (first and last fix always kept).
+ * vertices `[unixSeconds, lon, lat]` in time order, already folded to one per
+ * visit to a tolerance cell (first and last fix always kept). Already split
+ * at impossible steps, so no two consecutive vertices are a jump.
  */
 export type ActivityTrackRow = [
   number | string,
@@ -168,63 +180,33 @@ export type ActivityTrackCollection = {
 };
 
 /**
- * A step faster than this between two fixes of one run is a bad position,
+ * A step faster than this between two consecutive fixes is a bad position,
  * not fishing: AIS carries the odd fix on the far side of the world, and one
  * drew a straight line across the whole map (seen on the try-out, 2026-12-22).
- * The run is split there; a lone bad fix is left with one vertex and dropped.
- * Fishing bands top out at 7.5 kn, so 30 kn leaves room for any real fix.
+ * The run ends there (activity-source.ts, judged on the original fixes); a
+ * lone bad fix is left a run of one and dropped. Fishing bands top out at
+ * 7.5 kn, so 30 kn leaves room for any real fix.
  */
 export const ACTIVITY_TRACKS_MAX_STEP_KNOTS = 30;
 
-const EARTH_RADIUS_NM = 3440.065;
+/** Two fixes in the same second further apart than this (a cable) are a jump. */
+export const ACTIVITY_TRACKS_SAME_SECOND_NM = 0.1;
 
-/** Great-circle nautical miles between two `[lon, lat]`. */
-function distanceNm(
-  [lon1, lat1]: readonly [number, number],
-  [lon2, lat2]: readonly [number, number],
-): number {
-  const rad = Math.PI / 180;
-  const h =
-    Math.sin(((lat2 - lat1) * rad) / 2) ** 2 +
-    Math.cos(lat1 * rad) *
-      Math.cos(lat2 * rad) *
-      Math.sin(((lon2 - lon1) * rad) / 2) ** 2;
-  return 2 * EARTH_RADIUS_NM * Math.asin(Math.min(1, Math.sqrt(h)));
-}
+/** Earth radius for the jump's great-circle step, nautical miles. */
+export const ACTIVITY_TRACKS_EARTH_RADIUS_NM = 3440.065;
 
 /**
- * A run's vertices cut at every impossible step (see
- * `ACTIVITY_TRACKS_MAX_STEP_KNOTS`). Pieces keep their order; a piece may
- * hold one vertex, which the caller drops.
+ * Too many vertices to draw; the route answers `422 too_many_points`.
+ * `points` is null when ClickHouse refused the answer first (its result
+ * limits, activity-source.ts), so it was never counted.
  */
-export function splitAtJumps<
-  T extends readonly [number | string, number, number],
->(vertices: readonly T[]): T[][] {
-  const pieces: T[][] = [];
-  let piece: T[] = [];
-  vertices.forEach((vertex, i) => {
-    const previous = vertices[i - 1];
-    if (previous) {
-      const hours = (Number(vertex[0]) - Number(previous[0])) / 3600;
-      const nm = distanceNm([previous[1], previous[2]], [vertex[1], vertex[2]]);
-      // Same second: anything over a cable apart is two places at once.
-      const isJump =
-        hours > 0 ? nm / hours > ACTIVITY_TRACKS_MAX_STEP_KNOTS : nm > 0.1;
-      if (isJump) {
-        pieces.push(piece);
-        piece = [];
-      }
-    }
-    piece.push(vertex);
-  });
-  pieces.push(piece);
-  return pieces;
-}
-
-/** Too many vertices to draw; the route answers `422 too_many_points`. */
 export class TooManyTrackPointsError extends Error {
-  constructor(readonly points: number) {
-    super(`tracks answer holds ${points} vertices`);
+  constructor(readonly points: number | null) {
+    super(
+      points === null
+        ? "tracks answer over ClickHouse's result limit"
+        : `tracks answer holds ${points} vertices`,
+    );
   }
 }
 
@@ -295,32 +277,30 @@ export function buildActivityTrackCollection(
 ): ActivityTrackCollection {
   const features: ActivityTrackFeature[] = [];
   let points = 0;
-  for (const [vesselId, name, flag, typeId, run] of rows) {
-    for (const vertices of splitAtJumps(run)) {
-      if (vertices.length < 2) continue;
-      const coords = vertices.map(
-        ([, lon, lat]) => [Number(lon), Number(lat)] as [number, number],
-      );
-      const kept = simplifyIndices(coords, meta.tolerance);
-      points += kept.length;
-      if (points > maxPoints) throw new TooManyTrackPointsError(points);
-      features.push({
-        type: "Feature",
-        geometry: {
-          type: "LineString",
-          coordinates: kept.map((i) => coords[i] as [number, number]),
-        },
-        properties: {
-          vessel_id: Number(vesselId),
-          vessel_name: name?.trim() ? name.trim() : null,
-          flag_iso: flag.trim(),
-          vessel_type_id: Number(typeId),
-          coord_times: kept.map((i) =>
-            isoSecond(Number((vertices[i] as ActivityTrackRow[4][number])[0])),
-          ),
-        },
-      });
-    }
+  for (const [vesselId, name, flag, typeId, vertices] of rows) {
+    if (vertices.length < 2) continue;
+    const coords = vertices.map(
+      ([, lon, lat]) => [Number(lon), Number(lat)] as [number, number],
+    );
+    const kept = simplifyIndices(coords, meta.tolerance);
+    points += kept.length;
+    if (points > maxPoints) throw new TooManyTrackPointsError(points);
+    features.push({
+      type: "Feature",
+      geometry: {
+        type: "LineString",
+        coordinates: kept.map((i) => coords[i] as [number, number]),
+      },
+      properties: {
+        vessel_id: Number(vesselId),
+        vessel_name: name?.trim() ? name.trim() : null,
+        flag_iso: flag.trim(),
+        vessel_type_id: Number(typeId),
+        coord_times: kept.map((i) =>
+          isoSecond(Number((vertices[i] as ActivityTrackRow[4][number])[0])),
+        ),
+      },
+    });
   }
   features.sort(
     (a, b) =>

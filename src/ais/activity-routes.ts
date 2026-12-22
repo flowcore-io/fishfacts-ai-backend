@@ -20,7 +20,10 @@ import {
   vesselsCacheKey,
 } from "./activity";
 import type { ActivityResponseCache, BuiltBodies } from "./activity-cache";
-import type { ActivityDataSource } from "./activity-source";
+import {
+  type ActivityDataSource,
+  IncompleteUpstreamAnswerError,
+} from "./activity-source";
 import {
   type ActivityTracksQuery,
   TooManyTrackPointsError,
@@ -66,7 +69,10 @@ export function classifyUpstreamError(error: unknown): ActivityError | null {
   const message = error instanceof Error ? error.message : String(error);
   // 241: over the query's memory cap, which only a long window over a wide
   // view reaches. Read as "too long", which is what the user can change.
+  // A 200 body that was cut short is most likely the same, and must never
+  // be shaped and cached as the whole answer.
   if (
+    error instanceof IncompleteUpstreamAnswerError ||
     e.code === "159" ||
     e.code === "241" ||
     e.type === "TIMEOUT_EXCEEDED" ||
@@ -102,14 +108,21 @@ export function classifyUpstreamError(error: unknown): ActivityError | null {
   return null;
 }
 
-function acceptsGzip(header: string | undefined): boolean {
+/**
+ * Does `Accept-Encoding` allow gzip? An explicit `gzip` entry decides,
+ * `gzip;q=0` included; only without one does `*` speak for it (RFC 9110
+ * §12.5.3).
+ */
+export function acceptsGzip(header: string | undefined): boolean {
   if (!header) return false;
-  return header.split(",").some((part) => {
+  const quality = new Map<string, number>();
+  for (const part of header.split(",")) {
     const [coding, ...params] = part.trim().toLowerCase().split(";");
-    if (coding !== "gzip" && coding !== "*") return false;
     const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
-    return !q || Number(q.slice(2)) > 0;
-  });
+    quality.set(coding?.trim() ?? "", q ? Number(q.slice(2)) : 1);
+  }
+  const q = quality.get("gzip") ?? quality.get("*");
+  return q !== undefined && q > 0;
 }
 
 /** A tiny FIFO semaphore. */
@@ -282,17 +295,19 @@ async function buildTracks(
   q: ActivityTracksQuery,
   now: () => number,
 ): Promise<BuiltBodies> {
-  const rows = await deps.source.getActivityTracks({
-    from: q.from,
-    to: q.to,
-    bbox: q.bbox,
-    flags: q.flags,
-    types: q.types,
-    tolerance: q.tolerance,
-    minRunSeconds: q.minRunMinutes * 60,
-  });
   let collection: ReturnType<typeof buildActivityTrackCollection>;
   try {
+    // ClickHouse's result limits refuse an answer too big to draw before Bun
+    // holds it; the vertex count after thinning catches the rest.
+    const rows = await deps.source.getActivityTracks({
+      from: q.from,
+      to: q.to,
+      bbox: q.bbox,
+      flags: q.flags,
+      types: q.types,
+      tolerance: q.tolerance,
+      minRunSeconds: q.minRunMinutes * 60,
+    });
     collection = buildActivityTrackCollection(rows, {
       from: q.from,
       to: q.to,

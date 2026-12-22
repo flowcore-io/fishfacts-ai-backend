@@ -6,16 +6,21 @@ import {
   ActivityResponseCache,
 } from "../../src/ais/activity-cache";
 import {
+  acceptsGzip,
   classifyUpstreamError,
   createActivityRouter,
 } from "../../src/ais/activity-routes";
-import type {
-  ActivityCellsRequest,
-  ActivityDataSource,
-  ActivityHoverRequest,
-  ActivityTracksRequest,
+import {
+  type ActivityCellsRequest,
+  type ActivityDataSource,
+  type ActivityHoverRequest,
+  type ActivityTracksRequest,
+  IncompleteUpstreamAnswerError,
 } from "../../src/ais/activity-source";
-import type { ActivityTrackRow } from "../../src/ais/activity-tracks";
+import {
+  type ActivityTrackRow,
+  TooManyTrackPointsError,
+} from "../../src/ais/activity-tracks";
 
 const NOW = Date.parse("2026-11-09T12:00:00Z");
 const SEASON =
@@ -451,6 +456,35 @@ describe("classifyUpstreamError", () => {
       "upstream_unavailable",
     );
     expect(classifyUpstreamError(new Error("Unknown column"))).toBeNull();
+    expect(
+      classifyUpstreamError(new IncompleteUpstreamAnswerError("cut"))?.code,
+    ).toBe("upstream_timeout");
+  });
+});
+
+describe("acceptsGzip", () => {
+  test.each([
+    ["gzip", true],
+    ["br, gzip;q=0.5", true],
+    ["*", true],
+    ["*;q=1", true],
+    ["identity", false],
+    ["gzip;q=0", false],
+    ["gzip;q=0, *;q=1", false],
+    ["*;q=1, gzip;q=0", false],
+    ["*;q=0, gzip", true],
+    ["*;q=0", false],
+  ])("%s → %p", (header, gzip) => {
+    expect(acceptsGzip(header)).toBe(gzip);
+  });
+
+  test("a refused gzip gets the plain body even with a wildcard", async () => {
+    const { source } = fakeSource();
+    const res = await makeApp(source).request(SEASON, {
+      headers: { "Accept-Encoding": "gzip;q=0, *;q=1" },
+    });
+    expect(res.headers.get("content-encoding")).toBeNull();
+    expect((await res.json()).type).toBe("FeatureCollection");
   });
 });
 
@@ -510,6 +544,46 @@ describe("GET /api/ais/activity/tracks", () => {
     const again = await app.request(TRACKS);
     expect((await again.json()).meta.cached).toBe(true);
     await app.request(TRACKS.replace("zoom=7", "zoom=9"));
+    expect(calls.tracks).toHaveLength(2);
+  });
+
+  test.each([
+    ["bbox", TRACKS.replace("bbox=-10,60,-4,63", "bbox=-10,60,-4,62")],
+    ["minRunMinutes", `${TRACKS}&minRunMinutes=30`],
+    ["flags", `${TRACKS}&flags=NO`],
+    ["types", `${TRACKS}&types=3`],
+    ["window", TRACKS.replace("2025-10-08", "2025-10-09")],
+  ])("a request differing only in %s is its own entry", async (_, other) => {
+    const { source, calls } = fakeSource();
+    const app = makeApp(source);
+    await app.request(TRACKS);
+    const res = await app.request(other);
+    expect(res.headers.get("x-activity-cache")).toBe("built");
+    expect(calls.tracks).toHaveLength(2);
+  });
+
+  test("ClickHouse refusing an answer over its result limits → 422 too_many_points, not cached", async () => {
+    const { source, calls } = fakeSource({
+      fail: new TooManyTrackPointsError(null),
+    });
+    const app = makeApp(source);
+    for (let i = 0; i < 2; i++) {
+      expect(await errorOf(await app.request(TRACKS))).toEqual({
+        status: 422,
+        body: { error: expect.any(String), code: "too_many_points" },
+      });
+    }
+    expect(calls.tracks).toHaveLength(2);
+  });
+
+  test("an answer cut short → 504 upstream_timeout, not cached", async () => {
+    const { source, calls } = fakeSource({
+      fail: new IncompleteUpstreamAnswerError("cut short"),
+    });
+    const app = makeApp(source);
+    for (let i = 0; i < 2; i++) {
+      expect((await app.request(TRACKS)).status).toBe(504);
+    }
     expect(calls.tracks).toHaveLength(2);
   });
 

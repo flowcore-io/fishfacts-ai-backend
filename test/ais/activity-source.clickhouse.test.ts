@@ -32,6 +32,8 @@ import {
 import {
   ACTIVITY_TRACKS_MIN_TOLERANCE_DEG,
   type ActivityTrackRow,
+  activityTracksTolerance,
+  buildActivityTrackCollection,
 } from "../../src/ais/activity-tracks";
 import { runClickhouseMigrations } from "../../src/ais/clickhouse-migrate";
 import type { Env } from "../../src/env";
@@ -72,6 +74,12 @@ const V = {
   fourRuns: 14,
   allShort: 15,
   shortTransit: 16,
+  atUpperBound: 17,
+  jumpAtZoom: 18,
+  loneBadFix: 19,
+  splitOutside: 20,
+  revisit: 21,
+  twoZooms: 22,
 } as const;
 
 type Fix = {
@@ -99,6 +107,8 @@ function row(f: Fix) {
 }
 
 const day = (d: string, hhmm: string) => `2025-10-${d}T${hhmm}:00Z`;
+const minuteOf = (d: string, minutes: number) =>
+  new Date(Date.parse(day(d, "00:00")) + minutes * 60_000).toISOString();
 
 function fishingRun(
   vessel: number,
@@ -261,6 +271,89 @@ const FIXES: Fix[] = [
   ...fishingRun(V.shortTransit, "13", 0, 5, -6.75).map((fix) => ({
     ...fix,
     at: new Date(Date.parse(fix.at) + 140 * 60_000).toISOString(),
+  })),
+
+  // A fix exactly at the window's end belongs to the next window.
+  ...(
+    [
+      ["14", "23:40", -6.75],
+      ["14", "23:50", -6.74],
+      ["15", "00:00", -6.73],
+    ] as const
+  ).map(([d, t, lon]) => ({
+    vessel: V.atUpperBound,
+    at: day(d, t),
+    lat: 62.01,
+    lon,
+  })),
+
+  // The cold review's zoom-dependent jump: a fix a minute, 0.001° apart, then
+  // 0.121° (~205 kn) between minutes 9 and 10. Thinned first, zoom 3 kept
+  // minutes 0, 1, 10, 11 and saw a 9-minute step under 30 kn.
+  ...[
+    ...Array.from({ length: 10 }, (_, i) => -6.75 + 0.001 * i),
+    -6.62,
+    -6.619,
+  ].map((lon, i) => ({
+    vessel: V.jumpAtZoom,
+    at: minuteOf("15", i),
+    lat: 62,
+    lon,
+  })),
+  // One bad fix on the far side of the world, between real ones.
+  ...(
+    [
+      [-6.75, 62.01],
+      [-6.73, 62.02],
+      [179.9, 61.9],
+      [-6.71, 62.03],
+      [-6.69, 62.04],
+    ] as const
+  ).map(([lon, lat], i) => ({
+    vessel: V.loneBadFix,
+    at: minuteOf("15", i * 10),
+    lat,
+    lon,
+  })),
+
+  // The cold review's split run: 10 min near the Faroes, a jump to the North
+  // Sea, 10 min there. Neither piece is 25 min; the second is outside the bbox.
+  ...(
+    [
+      [-6.76, 62],
+      [-6.75, 62],
+      [0, 55],
+      [0.01, 55],
+    ] as const
+  ).map(([lon, lat], i) => ({
+    vessel: V.splitOutside,
+    at: minuteOf("16", i * 10),
+    lat,
+    lon,
+  })),
+
+  // The cold review's out-and-back: east, back to the minute-10 spot, north.
+  ...(
+    [
+      [-6.76, 62],
+      [-6.75, 62],
+      [-6.73, 62],
+      [-6.75, 62],
+      [-6.75, 62.01],
+    ] as const
+  ).map(([lon, lat], i) => ({
+    vessel: V.revisit,
+    at: minuteOf("17", i * 10),
+    lat,
+    lon,
+  })),
+
+  // Seven fixes 0.01° apart, all inside one zoom-3 cell (0.0879°).
+  ...Array.from({ length: 7 }, (_, i) => ({
+    vessel: V.twoZooms,
+    at: minuteOf("18", i * 10),
+    lat: 62.01,
+    lon: -6.76 + 0.01 * i,
   })),
 
   // A registered non-fishing type at fishing speed, right on scenario 1's cell.
@@ -617,16 +710,15 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
 
   const FAROES: ActivityBbox = [-8, 61.5, -6, 62.5];
 
-  test("tracks: runs split at the gap rule; a fix shared by a cell keeps the first; first and last kept", async () => {
-    // 00:00–00:50 (the out-of-band 00:15 fix dropped, 00:10's duplicate
-    // folded), then the 31-min hole, then 01:21–01:26. The cargo vessel is
-    // not a fishing type.
+  test("tracks: runs split at the gap rule; a stay in one cell folds to its first fix; first and last kept", async () => {
+    // 00:00–00:50 (the out-of-band 00:15 fix dropped, 00:10 and 00:20 in the
+    // start's own cell folded into it), then the 31-min hole, then
+    // 01:21–01:26. The cargo vessel is not a fishing type.
     expect(await tracks("01", FAROES)).toEqual([
       [
         V.gapRule,
         [
           ["00:00", -6.75, 62.01],
-          ["00:10", -6.75, 62.01],
           ["00:50", -6.75, 62.01],
         ],
       ],
@@ -656,24 +748,169 @@ describe.skipIf(!CH_URL)("activity SQL, executed on ClickHouse", () => {
 
   test("tracks: the minimum run drops the short run and splits at an observed transit", async () => {
     const [short, long] = await tracks("09", FAROES);
-    expect(short?.[1].map(([t]) => t)).toEqual(["00:00", "00:10", "00:20"]);
-    expect(long?.[1].map(([t]) => t)).toEqual(["01:00", "01:10", "01:40"]);
+    expect(short?.[1].map(([t]) => t)).toEqual(["00:00", "00:20"]);
+    expect(long?.[1].map(([t]) => t)).toEqual(["01:00", "01:40"]);
     expect(
       (await tracks("09", FAROES, 30 * 60)).map(([, pts]) => pts[0]?.[0]),
     ).toEqual(["01:00"]);
 
-    // Off: the 8 kn fix is dropped and the 20-min step joins one run.
-    expect(await tracks("13", FAROES)).toHaveLength(1);
+    // Off: the 8 kn fix is dropped, but the 20-min step it leaves crosses 1°
+    // of longitude (~85 kn), a jump: two runs all the same. (Scenario 1 has
+    // an off-band fix dropped inside one run.)
+    expect((await tracks("13", FAROES)).map(([, pts]) => pts[0]?.[0])).toEqual([
+      "00:00",
+      "02:20",
+    ]);
     const split = await tracks("13", FAROES, 3 * 60 * 60);
     expect(split).toHaveLength(1);
     expect(split[0]?.[1][0]).toEqual(["02:20", -6.75, 62.01]);
   });
 
-  test("tracks: a coarser tolerance folds more, never the ends", async () => {
+  test("tracks: a run that stays at one spot is its first and last fix", async () => {
     const fine = await tracks("11", [-8, 61.5, -7.5, 62.5]);
     expect(fine).toHaveLength(1);
-    // Every fix at one spot: start, one per cell, end.
-    expect(fine[0]?.[1].map(([t]) => t)).toEqual(["06:00", "06:10", "08:00"]);
+    expect(fine[0]?.[1].map(([t]) => t)).toEqual(["06:00", "08:00"]);
+  });
+
+  test("tracks: the zoom's tolerance sets the fold; a coarser one folds more, never the ends", async () => {
+    const times = async (zoom: number) =>
+      (await tracks("18", FAROES, 0, activityTracksTolerance(zoom))).map(
+        ([, pts]) => pts.map(([t]) => t),
+      );
+    expect(await times(12)).toEqual([
+      ["00:00", "00:10", "00:20", "00:30", "00:40", "00:50", "01:00"],
+    ]);
+    expect(await times(3)).toEqual([["00:00", "01:00"]]);
+  });
+
+  test("tracks: a run exactly at the minimum still comes back", async () => {
+    expect(
+      (await tracks("11", FAROES, 2 * 60 * 60)).map(([, pts]) => pts[0]?.[0]),
+    ).toEqual(["00:00", "06:00"]);
+  });
+
+  test("tracks: a fix exactly at the window's end is not in it", async () => {
+    expect(await tracks("14", FAROES)).toEqual([
+      [
+        V.atUpperBound,
+        [
+          ["23:40", -6.75, 62.01],
+          ["23:50", -6.74, 62.01],
+        ],
+      ],
+    ]);
+  });
+
+  /** As drawn: `[vesselId, [HH:MM, …]]` per feature, after Douglas–Peucker. */
+  async function drawn(
+    d: string,
+    bbox: ActivityBbox,
+    zoom: number,
+    minRunSeconds = 0,
+    on = source,
+  ) {
+    const rows = await on.getActivityTracks({
+      ...dayWindow(d),
+      bbox,
+      flags: FLAGS,
+      types: TYPES,
+      tolerance: activityTracksTolerance(zoom),
+      minRunSeconds,
+    });
+    return buildActivityTrackCollection(rows, {
+      ...dayWindow(d),
+      bbox,
+      zoom,
+      tolerance: activityTracksTolerance(zoom),
+      minRunMinutes: minRunSeconds / 60,
+      generatedAt: "2026-12-22T00:00:00.000Z",
+      cached: false,
+    }).features.map(
+      (f) =>
+        [
+          f.properties.vessel_id,
+          f.properties.coord_times.map((t) => t.slice(11, 16)),
+        ] as const,
+    );
+  }
+
+  test("tracks: a jump splits the run on the original fixes, so every zoom draws the same runs", async () => {
+    const pieces: Array<readonly [number, string[]]> = [
+      [V.jumpAtZoom, ["00:00", "00:09"]],
+      [V.jumpAtZoom, ["00:10", "00:11"]],
+    ];
+    const jumpOnly = (f: readonly [number, string[]]) => f[0] === V.jumpAtZoom;
+    expect((await drawn("15", FAROES, 12)).filter(jumpOnly)).toEqual(pieces);
+    expect((await drawn("15", FAROES, 3)).filter(jumpOnly)).toEqual(pieces);
+  });
+
+  test("tracks: a lone fix on the far side of the world is cut out; the real pieces stay", async () => {
+    expect(
+      (await drawn("15", FAROES, 12)).filter(([id]) => id === V.loneBadFix),
+    ).toEqual([
+      [V.loneBadFix, ["00:00", "00:10"]],
+      [V.loneBadFix, ["00:30", "00:40"]],
+    ]);
+  });
+
+  test("tracks: each piece of a split run must qualify and touch the bbox on its own", async () => {
+    const bbox: ActivityBbox = [-7, 61, -6, 63];
+    expect(await drawn("16", bbox, 12, 25 * 60)).toEqual([]);
+    expect(await drawn("16", bbox, 12)).toEqual([
+      [V.splitOutside, ["00:00", "00:10"]],
+    ]);
+  });
+
+  test("tracks: a return to a cell keeps its vertex, so an out-and-back keeps its turn", async () => {
+    const bbox: ActivityBbox = [-7, 61, -6, 63];
+    expect(
+      (await tracks("17", bbox)).map(([, pts]) => pts.map(([t]) => t)),
+    ).toEqual([["00:00", "00:10", "00:20", "00:30", "00:40"]]);
+    expect(await drawn("17", bbox, 12)).toEqual([
+      [V.revisit, ["00:00", "00:20", "00:30", "00:40"]],
+    ]);
+  });
+
+  test("windows are UTC whatever the session's timezone", async () => {
+    const elsewhere = createClient({
+      url: CH_URL,
+      username: CH_USER,
+      password: CH_PASSWORD,
+      database: DATABASE,
+      clickhouse_settings: { session_timezone: "America/New_York" },
+    });
+    try {
+      const ny = new ClickhouseActivitySource(elsewhere);
+      const req = {
+        ...dayWindow("01"),
+        bbox: null,
+        flags: FLAGS,
+        types: TYPES,
+        minRunSeconds: 0,
+      };
+      const utcCells = await source.getActivityCells(req);
+      expect(utcCells.length).toBeGreaterThan(0);
+      expect(await ny.getActivityCells(req)).toEqual(utcCells);
+
+      const hoverReq = {
+        windows: [dayWindow("01")],
+        lat: 62.025,
+        lon: -6.75,
+        radiusKm: 1,
+        flags: FLAGS,
+        types: TYPES,
+        minRunSeconds: 0,
+      };
+      const utcHover = await source.getHoverRows(hoverReq);
+      expect(utcHover.length).toBeGreaterThan(0);
+      expect(await ny.getHoverRows(hoverReq)).toEqual(utcHover);
+
+      const utcTracks = await drawn("01", FAROES, 12);
+      expect(utcTracks.length).toBeGreaterThan(0);
+      expect(await drawn("01", FAROES, 12, 0, ny)).toEqual(utcTracks);
+    } finally {
+      await elsewhere.close();
+    }
   });
 
   test("tracks: steaming draws nothing", async () => {

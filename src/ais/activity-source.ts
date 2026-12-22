@@ -37,7 +37,14 @@ import {
   type ActivityHoverRow,
   type ActivityWindow,
 } from "./activity";
-import type { ActivityTrackRow } from "./activity-tracks";
+import {
+  ACTIVITY_TRACKS_MAX_POINTS,
+  ACTIVITY_TRACKS_MAX_STEP_KNOTS,
+  ACTIVITY_TRACKS_SAME_SECOND_NM,
+  type ActivityTrackRow,
+  ACTIVITY_TRACKS_EARTH_RADIUS_NM as EARTH_RADIUS_NM,
+  TooManyTrackPointsError,
+} from "./activity-tracks";
 
 /** ClickHouse's own budget for one activity query; over it is `504 upstream_timeout`. */
 export const ACTIVITY_QUERY_BUDGET_SECONDS = 30;
@@ -87,6 +94,34 @@ export type ActivityTracksRequest = {
  * than starve the heatmap on the same 3-core box.
  */
 export const ACTIVITY_TRACKS_MAX_MEMORY_BYTES = 3_000_000_000;
+
+/**
+ * Most runs one tracks answer may hold. Every run keeps at least two vertices
+ * through Douglas–Peucker, so more runs than this could never fit
+ * `ACTIVITY_TRACKS_MAX_POINTS` anyway: ClickHouse refuses them (→ 422
+ * `too_many_points`) before Bun holds a single row.
+ */
+export const ACTIVITY_TRACKS_MAX_RESULT_ROWS = ACTIVITY_TRACKS_MAX_POINTS / 2;
+
+/**
+ * Most bytes of one tracks answer, as ClickHouse counts them (in memory, not
+ * as JSON). A vertex `(UInt32, Float64, Float64)` is 20 B and a run's ids,
+ * name and flag about 40 B (measured on 24.10). This allows twice the vertex
+ * cap before Douglas–Peucker, plus that row overhead for a full
+ * `ACTIVITY_TRACKS_MAX_RESULT_ROWS`: 90 MB. Over it is 422 `too_many_points`.
+ */
+export const ACTIVITY_TRACKS_MAX_RESULT_BYTES =
+  2 * ACTIVITY_TRACKS_MAX_POINTS * 20 + ACTIVITY_TRACKS_MAX_RESULT_ROWS * 40;
+
+/** ClickHouse `TOO_MANY_ROWS_OR_BYTES`: over `max_result_rows` / `max_result_bytes`. */
+const CH_TOO_MANY_ROWS_OR_BYTES = "396";
+
+/**
+ * A 200 body that is not a whole answer: cut short, or ending in an error
+ * ClickHouse could only append once the rows had started (its 30 s budget,
+ * its memory cap). The routes answer 504 and cache nothing.
+ */
+export class IncompleteUpstreamAnswerError extends Error {}
 
 export type RegistryRow = {
   vessel_id: number;
@@ -194,6 +229,16 @@ function runStage(minRunSeconds: number, partitionBy: string) {
   };
 }
 
+/**
+ * `event_time` in `[{from}, {to})`, the two named parameters. Bound as UTC
+ * explicitly: a bare `DateTime64(3)` parameter is read in the session's
+ * timezone, so a server or session set to anything else would move every
+ * window by its offset (the table stores UTC).
+ */
+function inWindow(from: string, to: string): string {
+  return `event_time >= {${from}:DateTime64(3, 'UTC')} AND event_time < {${to}:DateTime64(3, 'UTC')}`;
+}
+
 /** `WHERE a AND b`, or nothing when there is no condition. */
 function where(conditions: string[]): string {
   return conditions.length ? `WHERE ${conditions.join("\n      AND ")}` : "";
@@ -253,8 +298,7 @@ export function buildActivityCellsQuery(req: ActivityCellsRequest): BuiltQuery {
   const minRunSeconds = req.minRunSeconds ?? ACTIVITY_DEFAULT_MIN_RUN_SECONDS;
   const track = runTrack(minRunSeconds, band.predicate, "vessel_id");
   const run = runStage(minRunSeconds, "vessel_id");
-  const window =
-    "event_time >= {from:DateTime64(3)} AND event_time < {to:DateTime64(3)}";
+  const window = inWindow("from", "to");
   // The returned cells: every cell a point inside the bbox can fall in,
   // [floor(min / g), floor(max / g)] on each axis — whole cells, not the bbox.
   const inReturnedCells = (ix: string, iy: string) =>
@@ -389,16 +433,16 @@ export function hoverPrefilter(
  */
 export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
   const windowParams: Record<string, string> = {};
-  const inWindow: string[] = [];
+  const inAnyWindow: string[] = [];
   const windowIndex: string[] = [];
   req.windows.forEach((w, i) => {
     windowParams[`w${i}f`] = isoToCh(w.from);
     windowParams[`w${i}t`] = isoToCh(w.to);
-    const test = `(event_time >= {w${i}f:DateTime64(3)} AND event_time < {w${i}t:DateTime64(3)})`;
-    inWindow.push(test);
+    const test = `(${inWindow(`w${i}f`, `w${i}t`)})`;
+    inAnyWindow.push(test);
     windowIndex.push(test, String(i));
   });
-  const anyWindow = `(${inWindow.join(" OR ")})`;
+  const anyWindow = `(${inAnyWindow.join(" OR ")})`;
   const area = hoverPrefilter(req.lat, req.lon, req.radiusKm);
   const areaParams: Record<string, number> = {
     minLat: area.minLat,
@@ -485,13 +529,26 @@ export function buildActivityHoverQuery(req: ActivityHoverRequest): BuiltQuery {
  *
  * Runs are the heatmap's (`buildActivityCellsQuery`): the same band, gap rule
  * and minimum, computed over each candidate vessel's WHOLE in-window track,
- * so a run is never cut by the bbox. The bbox picks the candidate vessels
- * (an in-band fix inside it) and then the runs (at least one fix inside);
- * a picked run is returned whole, so its first and last time are its own.
+ * so a run is never cut by the bbox. Without a minimum, off-band fixes are
+ * dropped before runs are formed, as the heatmap does; with one, an off-band
+ * fix ends the run.
  *
- * Thinning starts here: within a run, fixes are folded to one per
- * `tolerance` grid cell (the first fix there), except the run's first and
- * last fix, which are always kept. Douglas–Peucker then runs in TypeScript.
+ * One rule more than the heatmap: a step faster than
+ * `ACTIVITY_TRACKS_MAX_STEP_KNOTS` between two consecutive fixes (or two
+ * fixes in the same second over a cable apart) is a bad position, and ends
+ * the run just as a step over the gap rule does, crediting nothing. It is
+ * judged on the ORIGINAL fixes, before any thinning, so every zoom sees the
+ * same runs. Each resulting piece is then a run of its own: its credit, the
+ * minimum, its bbox contact and its first and last fix are its own.
+ *
+ * The bbox picks the candidate vessels (an in-band fix inside it) and then
+ * the runs (at least one fix inside); a picked run is returned whole, so its
+ * first and last time are its own.
+ *
+ * Thinning starts here: within a run, consecutive fixes in one `tolerance`
+ * grid cell fold to the first of them; a later return to that cell is a new
+ * visit and keeps its own vertex. A run's first and last fix are always
+ * kept. Douglas–Peucker then runs in TypeScript.
  */
 export function buildActivityTracksQuery(
   req: ActivityTracksRequest,
@@ -501,11 +558,15 @@ export function buildActivityTracksQuery(
   const track = runTrack(minRunSeconds, band.predicate, "vessel_id");
   // Off, `fx` holds in-band fixes only; on, every registry fix with its band flag.
   const inBand = minRunSeconds > 0 ? "tupleElement(p, 3)" : "toUInt8(1)";
-  const window =
-    "event_time >= {from:DateTime64(3)} AND event_time < {to:DateTime64(3)}";
+  const window = inWindow("from", "to");
   const inBbox = (lon: string, lat: string) =>
     `${lon} >= {minLon:Float64} AND ${lon} <= {maxLon:Float64}
         AND ${lat} >= {minLat:Float64} AND ${lat} <= {maxLat:Float64}`;
+  // The previous fix of the vessel, over the same frame as the gap's lag.
+  const previous = (expr: string) => `lagInFrame(${expr}, 1, ${expr}) OVER (
+        PARTITION BY vessel_id ORDER BY event_time
+        ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)`;
+  const cell = (deg: string) => `toInt64(floor(${deg} / {tolerance:Float64}))`;
   const query = `
   WITH
   ${REGISTRY_CTE},
@@ -521,10 +582,26 @@ export function buildActivityTracksQuery(
       ${track.filter}
     GROUP BY vessel_id, event_time
   ),
-  credited AS (
+  stepped AS (
     SELECT vessel_id, event_time, tupleElement(p, 1) AS la,
-      tupleElement(p, 2) AS lo, ${inBand} AS in_band, ${track.gap} AS gap_s
+      tupleElement(p, 2) AS lo, ${inBand} AS in_band, ${track.gap} AS step_gap_s,
+      ${previous("tupleElement(p, 1)")} AS prev_la,
+      ${previous("tupleElement(p, 2)")} AS prev_lo,
+      toInt64(toUnixTimestamp(event_time))
+        - toInt64(toUnixTimestamp(${previous("event_time")})) AS step_s
     FROM fx
+  ),
+  credited AS (
+    SELECT vessel_id, event_time, la, lo, in_band,
+      2 * {earthNm:Float64} * asin(sqrt(least(1,
+        pow(sin(radians(la - prev_la) / 2), 2)
+        + cos(radians(prev_la)) * cos(radians(la))
+          * pow(sin(radians(lo - prev_lo) / 2), 2)))) AS step_nm,
+      if(step_s > 0, step_nm * 3600 > {maxKnots:Float64} * step_s,
+        step_nm > {sameSecondNm:Float64}) AS jump,
+      if(jump, 0, step_gap_s) AS gap_s,
+      ${cell("lo")} != ${cell("prev_lo")} OR ${cell("la")} != ${cell("prev_la")} AS new_cell
+    FROM stepped
   ),
   runs AS (
     SELECT *,
@@ -541,24 +618,14 @@ export function buildActivityTracksQuery(
       max(toUInt8(${inBbox("lo", "la")})) OVER (PARTITION BY vessel_id, run) AS touches
     FROM runs
   ),
-  cells AS (
-    SELECT vessel_id, run,
-      multiIf(event_time = run_start, -1, event_time = run_end, -2, 0) AS edge,
-      toInt64(floor(lo / {tolerance:Float64})) AS cx,
-      toInt64(floor(la / {tolerance:Float64})) AS cy,
-      min(event_time) AS t,
-      argMin(lo, event_time) AS x,
-      argMin(la, event_time) AS y
-    FROM kept
-    WHERE in_band = 1 AND touches = 1
-      ${minRunSeconds > 0 ? "AND run_s >= {minRun:UInt32}" : ""}
-    GROUP BY vessel_id, run, edge, cx, cy
-  ),
   feat AS (
     SELECT vessel_id, run,
       arraySort(v -> v.1, groupArray(
-        (toUInt32(toUnixTimestamp(t)), round(x, 5), round(y, 5)))) AS pts
-    FROM cells
+        (toUInt32(toUnixTimestamp(event_time)), round(lo, 5), round(la, 5)))) AS pts
+    FROM kept
+    WHERE in_band = 1 AND touches = 1
+      ${minRunSeconds > 0 ? "AND run_s >= {minRun:UInt32}" : ""}
+      AND (new_cell OR event_time = run_start OR event_time = run_end)
     GROUP BY vessel_id, run
     HAVING count() >= 2
   )
@@ -574,6 +641,9 @@ export function buildActivityTracksQuery(
       ...band.params,
       maxGap: ACTIVITY_MAX_GAP_SECONDS,
       ...(minRunSeconds > 0 ? { minRun: minRunSeconds } : {}),
+      maxKnots: ACTIVITY_TRACKS_MAX_STEP_KNOTS,
+      sameSecondNm: ACTIVITY_TRACKS_SAME_SECOND_NM,
+      earthNm: EARTH_RADIUS_NM,
       tolerance: req.tolerance,
       minLon: req.bbox[0],
       minLat: req.bbox[1],
@@ -646,24 +716,30 @@ export class ClickhouseActivitySource implements ActivityDataSource {
     req: ActivityTracksRequest,
   ): Promise<ActivityTrackRow[]> {
     const built = buildActivityTracksQuery(req);
-    const rs = await this.client.query({
-      ...built,
-      format: "JSONCompactEachRow",
-      clickhouse_settings: {
-        max_execution_time: ACTIVITY_QUERY_BUDGET_SECONDS,
-        max_memory_usage: String(ACTIVITY_TRACKS_MAX_MEMORY_BYTES),
-      },
-    });
-    const rows = (await rs.json()) as unknown[];
-    // An error after the first bytes (the 30 s budget, the memory cap) comes
-    // as text inside a 200 body, so a row that is not one run means the
-    // answer was cut short. Never shape or cache half an answer.
-    if (!rows.every((r) => Array.isArray(r) && r.length === 5)) {
-      throw new Error(
-        "ClickHouse tracks answer cut short (timeout or error mid-stream)",
-      );
+    let text: string;
+    try {
+      // JSONCompact, not JSONCompactEachRow: one framed document that only
+      // parses when it arrived whole, with its own row count.
+      const rs = await this.client.query({
+        ...built,
+        format: "JSONCompact",
+        clickhouse_settings: {
+          max_execution_time: ACTIVITY_QUERY_BUDGET_SECONDS,
+          max_memory_usage: String(ACTIVITY_TRACKS_MAX_MEMORY_BYTES),
+          max_result_rows: String(ACTIVITY_TRACKS_MAX_RESULT_ROWS),
+          max_result_bytes: String(ACTIVITY_TRACKS_MAX_RESULT_BYTES),
+          result_overflow_mode: "throw",
+        },
+      });
+      text = await rs.text();
+    } catch (error) {
+      // Refused before the first byte: an ordinary ClickHouse error.
+      if ((error as { code?: unknown })?.code === CH_TOO_MANY_ROWS_OR_BYTES) {
+        throw new TooManyTrackPointsError(null);
+      }
+      throw error;
     }
-    return rows as ActivityTrackRow[];
+    return readTrackRows(text);
   }
 
   /** Ready once a registry snapshot exists: without one every answer is empty. */
@@ -698,6 +774,46 @@ export class ClickhouseActivitySource implements ActivityDataSource {
       format: "JSONEachRow",
     });
   }
+}
+
+/**
+ * A tracks answer's rows, only if the body is one whole JSONCompact document:
+ * it parses, carries no `exception` (24.x writes an error after the first
+ * rows there), its `rows` count matches `data`, and every row is one run.
+ * A body cut short, or with an error appended as text (25.11+ tags it), does
+ * not parse. An error that is the result limit is `too_many_points`; anything
+ * else is `IncompleteUpstreamAnswerError`.
+ */
+export function readTrackRows(text: string): ActivityTrackRow[] {
+  let body: { data?: unknown; rows?: unknown; exception?: unknown } | null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  const whole =
+    body !== null &&
+    typeof body === "object" &&
+    !("exception" in body) &&
+    Array.isArray(body.data) &&
+    body.rows === body.data.length;
+  if (!whole) {
+    const error =
+      typeof body?.exception === "string" ? body.exception : text.slice(-4096);
+    if (/\bCode: (\d+)\./.exec(error)?.[1] === CH_TOO_MANY_ROWS_OR_BYTES) {
+      throw new TooManyTrackPointsError(null);
+    }
+    throw new IncompleteUpstreamAnswerError(
+      "ClickHouse tracks answer cut short (timeout or error mid-stream)",
+    );
+  }
+  const rows = (body as { data: unknown[] }).data;
+  if (!rows.every((r) => Array.isArray(r) && r.length === 5)) {
+    throw new IncompleteUpstreamAnswerError(
+      "ClickHouse tracks answer holds a row that is not one run",
+    );
+  }
+  return rows as ActivityTrackRow[];
 }
 
 /** ISO 'YYYY-MM-DDTHH:MM:SS.sssZ' → ClickHouse 'YYYY-MM-DD HH:MM:SS.sss' (UTC). */
