@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.19.1](https://github.com/flowcore-io/fishfacts-ai-backend/compare/v2.19.0...v2.19.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **activity:** give Fishing effort queries 60 s instead of 30 s ([8b115af](https://github.com/flowcore-io/fishfacts-ai-backend/commit/8b115af6a70c5876524aa4cd6f788523937a9805))
+* **activity:** give Fishing effort queries 60 s instead of 30 s ([9351664](https://github.com/flowcore-io/fishfacts-ai-backend/commit/9351664b19ede3c3046f642ef95fb88f8c518c45))
+
 ## [2.19.0](https://github.com/flowcore-io/fishfacts-ai-backend/compare/v2.18.0...v2.19.0) (2026-12-22)
 
 
