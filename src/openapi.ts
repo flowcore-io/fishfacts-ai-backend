@@ -748,7 +748,7 @@ export const openApiDocument = {
               "`upstream_unavailable`: ClickHouse/MySQL unreachable, or the vessel registry not loaded yet",
           },
           "504": {
-            description: "`upstream_timeout`: ClickHouse over its 30 s budget",
+            description: "`upstream_timeout`: ClickHouse over its 60 s budget",
           },
         },
       },
@@ -833,7 +833,7 @@ export const openApiDocument = {
           },
           "504": {
             description:
-              "`upstream_timeout`: over the 30 s budget or the query's 3 GB memory cap, an answer that arrived cut short, or shaping it took over 10 s (never cached)",
+              "`upstream_timeout`: over the 60 s budget or the query's 3 GB memory cap, an answer that arrived cut short, or shaping it took over 10 s (never cached)",
           },
         },
       },
@@ -927,7 +927,7 @@ export const openApiDocument = {
               "`upstream_unavailable`: ClickHouse/MySQL unreachable, or the vessel registry not loaded yet",
           },
           "504": {
-            description: "`upstream_timeout`: ClickHouse over its 30 s budget",
+            description: "`upstream_timeout`: ClickHouse over its 60 s budget",
           },
         },
       },

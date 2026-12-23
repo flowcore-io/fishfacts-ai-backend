@@ -142,7 +142,7 @@ describe("tracks over a real ClickHouse client, bodies ClickHouse did not finish
       ].map((k) => [k, lastUrl?.searchParams.get(k)]),
     );
     expect(settings).toEqual({
-      max_execution_time: "30",
+      max_execution_time: "60",
       max_memory_usage: "3000000000",
       max_result_rows: "750000",
       max_result_bytes: "90000000",

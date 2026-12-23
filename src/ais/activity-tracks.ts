@@ -46,7 +46,8 @@ export const ACTIVITY_TRACKS_MAX_POINTS = 1_500_000;
  * at zoom 6. Measured on prod 2026-12-22 for 92 days (Sep–Nov): ~350 deg² took
  * 2.8–5.9 s and 0.7 GB in ClickHouse, 800 deg² 4.7–13.9 s and 1.0–1.3 GB, and
  * the North Atlantic at zoom 5 (~1 150 deg²) 27–31 s and 2.1–2.7 GB, over the
- * 30 s budget. Up to 31 days any bbox is fine (the world, 30 days: 3.1 s).
+ * 30 s budget the query had then. Up to 31 days any bbox is fine (the world,
+ * 30 days: 3.1 s).
  */
 export const ACTIVITY_TRACKS_MAX_LONG_BBOX_DEG2 = 800;
 
@@ -276,7 +277,7 @@ export const ACTIVITY_TRACKS_SIMPLIFY_CHUNK = 256;
 export const ACTIVITY_TRACKS_YIELD_EVERY_VERTICES = 20_000;
 
 /**
- * Most time shaping one answer may take (after ClickHouse's own 30 s); over
+ * Most time shaping one answer may take (after ClickHouse's own 60 s); over
  * it is `504 upstream_timeout`, never cached.
  */
 export const ACTIVITY_TRACKS_SHAPING_BUDGET_MS = 10_000;

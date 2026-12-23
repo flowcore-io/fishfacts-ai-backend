@@ -46,8 +46,12 @@ import {
   TooManyTrackPointsError,
 } from "./activity-tracks";
 
-/** ClickHouse's own budget for one activity query; over it is `504 upstream_timeout`. */
-export const ACTIVITY_QUERY_BUDGET_SECONDS = 30;
+/**
+ * ClickHouse's own budget for one activity query; over it is `504
+ * upstream_timeout`. The client's `request_timeout` (clickhouse-client.ts)
+ * must stay above it, or the client hangs up first.
+ */
+export const ACTIVITY_QUERY_BUDGET_SECONDS = 60;
 
 /**
  * `@turf/distance`'s earth radius, which the FE hover measures with — so a
@@ -118,7 +122,7 @@ const CH_TOO_MANY_ROWS_OR_BYTES = "396";
 
 /**
  * A 200 body that is not a whole answer: cut short, or ending in an error
- * ClickHouse could only append once the rows had started (its 30 s budget,
+ * ClickHouse could only append once the rows had started (its 60 s budget,
  * its memory cap). The routes answer 504 and cache nothing.
  */
 export class IncompleteUpstreamAnswerError extends Error {}

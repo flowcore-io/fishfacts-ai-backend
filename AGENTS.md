@@ -165,7 +165,7 @@ hover's vessel list. Code: `src/ais/activity*.ts`, `src/ais/vessel-registry.ts`.
   whole in-window track; the bbox only picks candidate vessels and cuts the
   returned cells. A regional cell = the global cell = the hover over it.
 - **Limits.** > 92 days → 422 `window_too_long`; > 31 days without a bbox of
-  ≤ 2 500 deg² → 422 `global_window_too_long`; ClickHouse budget 30 s → 504.
+  ≤ 2 500 deg² → 422 `global_window_too_long`; ClickHouse budget 60 s → 504.
   Hover `windows` must not overlap → 400. Auth is the `X-Auth-Token` header
   only.
 - **Tracks (`/api/ais/activity/tracks`).** The same runs as the heatmap, in
